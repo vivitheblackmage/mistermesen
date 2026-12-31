@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Sat, 05 Dec 2026 01:55:21 +0000
+Subject: [PATCH 21/40] MiSTer netplay: Satellaview, the headless test runner
+ goes on while a room's game loads
+
+A room or game picked in the BS-X town loads its game in place of the BS-X,
+and the emulator is not running for a moment then; the test runner took
+that for the end of the test and quit (seen with an SNES game). It now
+waits while the pick is being played (MisterBsxRooms.Playing).
+---
+ UI/Utilities/MisterBsxRooms.cs | 4 ++++
+ UI/Utilities/TestRunner.cs     | 2 +-
+ 2 files changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/UI/Utilities/MisterBsxRooms.cs b/UI/Utilities/MisterBsxRooms.cs
+index 0e04d902..f25da983 100644
+--- a/UI/Utilities/MisterBsxRooms.cs
++++ b/UI/Utilities/MisterBsxRooms.cs
+@@ -37,6 +37,10 @@ namespace Mesen.Utilities
+ 	{
+ 		private static int _playing = 0;   // 1 while a pick is played: another pick meanwhile is left alone
+ 
++		// A pick is being played: its game load stops the emulator for a moment
++		// (the headless test runner does not take that for the end)
++		public static bool Playing => Volatile.Read(ref _playing) == 1;
++
+ 		// owner: the file picker's window when the game is nowhere to be found
+ 		// (null headless: nobody is asked, the pick fails with a message)
+ 		public static async Task Play(MisterBsxRoomPick pick, Window? owner)
+diff --git a/UI/Utilities/TestRunner.cs b/UI/Utilities/TestRunner.cs
+index 2315c99a..49dad82a 100644
+--- a/UI/Utilities/TestRunner.cs
++++ b/UI/Utilities/TestRunner.cs
+@@ -64,7 +64,7 @@ namespace Mesen.Utilities
+ 			while(sw.ElapsedMilliseconds < timeout * 1000) {
+ 				System.Threading.Thread.Sleep(100);
+ 
+-				if(!EmuApi.IsRunning()) {
++				if(!EmuApi.IsRunning() && !MisterBsxRooms.Playing) {
+ 					result = EmuApi.GetStopCode();
+ 					break;
+ 				}
+-- 
+2.43.0
+

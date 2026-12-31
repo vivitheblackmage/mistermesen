@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Mon, 02 Nov 2026 19:00:03 +0000
+Subject: [PATCH 11/13] MiSTer netplay menu actions at the end of ActionType
+
+Inserted in the middle they gave every later ActionType a new number; at the
+end, Mesen's own values are unchanged.
+---
+ UI/Debugger/Utilities/ContextMenuAction.cs | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/UI/Debugger/Utilities/ContextMenuAction.cs b/UI/Debugger/Utilities/ContextMenuAction.cs
+index db185b86..4a735caf 100644
+--- a/UI/Debugger/Utilities/ContextMenuAction.cs
++++ b/UI/Debugger/Utilities/ContextMenuAction.cs
+@@ -598,8 +598,6 @@ namespace Mesen.Debugger.Utilities
+ 		StartServer,
+ 		StopServer,
+ 		SelectController,
+-		MisterNetplay,
+-		MisterNetplayStop,
+ 
+ 		[IconFile("Microphone")]
+ 		SoundRecorder,
+@@ -890,5 +888,9 @@ namespace Mesen.Debugger.Utilities
+ 		ResetProfilerData,
+ 		[IconFile("Copy")]
+ 		CopyToClipboard,
++
++		// MiSTer netplay: last, so Mesen's own values keep their numbers
++		MisterNetplay,
++		MisterNetplayStop,
+ 	}
+ }
+-- 
+2.43.0
+

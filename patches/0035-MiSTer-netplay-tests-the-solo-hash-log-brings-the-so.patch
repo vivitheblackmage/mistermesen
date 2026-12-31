@@ -1,0 +1,105 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Sun, 06 Dec 2026 00:27:56 +0000
+Subject: [PATCH 35/40] MiSTer netplay tests: the solo hash log brings the
+ sound CPU up to the tick; MNP_ARAMAT; MNP_SPCLOG logs all of $00F0-$00FF
+---
+ Core/Netplay/Mister/MisterNetplay.cpp | 20 ++++++++++++++++++++
+ Core/Netplay/Mister/MisterNetplay.h   |  2 ++
+ Core/Netplay/Mister/MisterSnesCrc.cpp |  2 +-
+ Core/Netplay/Mister/MisterSnesCrc.h   |  2 +-
+ 4 files changed, 24 insertions(+), 2 deletions(-)
+
+diff --git a/Core/Netplay/Mister/MisterNetplay.cpp b/Core/Netplay/Mister/MisterNetplay.cpp
+index 3a5e550c..44cf4d3d 100644
+--- a/Core/Netplay/Mister/MisterNetplay.cpp
++++ b/Core/Netplay/Mister/MisterNetplay.cpp
+@@ -10,6 +10,7 @@
+ #include "NES/Input/NesController.h"
+ #include "SNES/Input/SnesController.h"
+ #include "SNES/SnesConsole.h"
++#include "SNES/Spc.h"
+ #include "SNES/BaseCartridge.h"
+ #include "Netplay/Mister/MisterPowerOn.h"
+ #include "Netplay/Mister/MisterBsx.h"
+@@ -178,6 +179,11 @@ MisterNetplay::MisterNetplay(Emulator* emu) : _emu(emu)
+ 			MisterSnesCrc::SetDump(GetEnv("MNP_CRCDUMP"));
+ 			MisterSnesCrc::Enable([this](uint32_t f, uint32_t c, uint32_t r, const vector<vector<uint32_t>>& m) { FrameCrc(f, c, r, m); }, !GetEnv("MNP_BLEND").empty());
+ 		}
++		string aa = GetEnv("MNP_ARAMAT");
++		if(aa.find(':') != string::npos) {
++			_aramAt = (uint32_t)strtoul(aa.substr(0, aa.find(':')).c_str(), nullptr, 10);
++			_aramAtFile = aa.substr(aa.find(':') + 1);
++		}
+ 		string wl = GetEnv("MNP_WRAMLOG");
+ #ifdef _MSC_VER
+ 		if(!wl.empty() && fopen_s(&_wramLog, wl.c_str(), "wb")) _wramLog = nullptr;
+@@ -504,12 +510,26 @@ bool MisterNetplay::SoloInput(BaseControlDevice* device)
+ 	if(device->GetPort() == 1) { WritePad(device, _cur2); return true; }
+ 	uint32_t k = _emu->GetFrameCount();
+ 	if(_hashLog && k > 0) {
++		//the sound CPU runs when the CPU talks to it or a frame ends: bring it up to this clock first
++		if(SnesConsole* c = dynamic_cast<SnesConsole*>(_emu->GetConsole().get())) c->GetSpc()->Run();
+ 		ConsoleMemoryInfo w = _emu->GetMemory(MemoryType::SnesWorkRam), a = _emu->GetMemory(MemoryType::SpcRam);
+ 		fprintf(_hashLog, "frame %u wram %016llx aram %016llx\n", k - 1,
+ 			(unsigned long long)Fnv64(0xcbf29ce484222325ULL, (uint8_t*)w.Memory, w.Size),
+ 			(unsigned long long)Fnv64(0xcbf29ce484222325ULL, (uint8_t*)a.Memory, a.Size));
+ 		fflush(_hashLog);
+ 	}
++	if(k > 0 && k - 1 == _aramAt && !_aramAtFile.empty()) {
++		//MNP_ARAMAT=<frame>:<file>: ARAM at that tick, the sound CPU brought up to it (as with MNP_HASHLOG)
++		if(SnesConsole* c = dynamic_cast<SnesConsole*>(_emu->GetConsole().get())) c->GetSpc()->Run();
++		ConsoleMemoryInfo a = _emu->GetMemory(MemoryType::SpcRam);
++		FILE* f = nullptr;
++#ifdef _MSC_VER
++		if(fopen_s(&f, _aramAtFile.c_str(), "wb")) f = nullptr;
++#else
++		f = fopen(_aramAtFile.c_str(), "wb");
++#endif
++		if(f) { fwrite(a.Memory, 1, a.Size, f); fclose(f); }
++	}
+ 	if(_wramLog && k > 0) {
+ 		ConsoleMemoryInfo w = _emu->GetMemory(MemoryType::SnesWorkRam);
+ 		fwrite(w.Memory, 1, w.Size, _wramLog);
+diff --git a/Core/Netplay/Mister/MisterNetplay.h b/Core/Netplay/Mister/MisterNetplay.h
+index 6fa689ab..aae07d63 100644
+--- a/Core/Netplay/Mister/MisterNetplay.h
++++ b/Core/Netplay/Mister/MisterNetplay.h
+@@ -129,6 +129,8 @@ private:
+ 	uint32_t _soloFrame = 0;
+ 	FILE* _hashLog = nullptr;
+ 	FILE* _wramLog = nullptr;  // MNP_WRAMLOG=<file>: the solo test's whole WRAM at every tick (128 KB each)
++	uint32_t _aramAt = UINT32_MAX; // MNP_ARAMAT=<frame>:<file>: the solo test's ARAM at that frame's tick
++	string _aramAtFile;
+ 	uint32_t _dumpAt = 0;      // MNP_DUMPAT=<frame>:<file>: the RAM (SNES WRAM, NES internal RAM) at that tick of a session
+ 	uint32_t _desyncAt = 0;    // MNP_TESTDESYNC=<frame> (tests): an SNES session's backdrop colour changed here at that tick
+ 	uint16_t _desyncPad = 0;   // MNP_TESTDESYNC=<frame>:<pad> (tests): instead, player 1's input XOR pad (hex) here for 6 frames from that tick
+diff --git a/Core/Netplay/Mister/MisterSnesCrc.cpp b/Core/Netplay/Mister/MisterSnesCrc.cpp
+index 623a353c..4b4bae1e 100644
+--- a/Core/Netplay/Mister/MisterSnesCrc.cpp
++++ b/Core/Netplay/Mister/MisterSnesCrc.cpp
+@@ -452,7 +452,7 @@ void MisterSnesCrc::SpcLog(uint64_t cycle, uint16_t addr, char rw, uint8_t value
+ #endif
+ 	}
+ 	if(!f || _s.frame < f0 || _s.frame > f1) return;
+-	if(cycle < 3000 || addr == 0xF1 || (addr & 0xFFFC) == 0xF4) {
++	if(cycle < 3000 || (addr & 0xFFF0) == 0xF0) {
+ 		fprintf(f, "S %llu %llu %04x %c %02x\n", (unsigned long long)cycle, (unsigned long long)masterClock, addr, rw, value);
+ 	}
+ }
+diff --git a/Core/Netplay/Mister/MisterSnesCrc.h b/Core/Netplay/Mister/MisterSnesCrc.h
+index 0804081a..95eca5db 100644
+--- a/Core/Netplay/Mister/MisterSnesCrc.h
++++ b/Core/Netplay/Mister/MisterSnesCrc.h
+@@ -143,7 +143,7 @@ public:
+ 	// Tests (MNP_SPCLOG=F0:F1:FILE): the SPC's bus in frames F0..F1, as
+ 	// tools/snes_crc's --smptrace logs the core's SMP: "S m clock addr r|w
+ 	// data" (m its cycle since reset, clock the master clock it ran at); all of
+-	// the first 3000, then $00F1 and the ports $00F4-$00F7
++	// the first 3000, then its I/O registers $00F0-$00FF
+ 	static inline bool SpcLogOn = false;   // set by Enable() when MNP_SPCLOG is
+ 	static void SpcLog(uint64_t cycle, uint16_t addr, char rw, uint8_t value, uint64_t masterClock);
+ 
+-- 
+2.43.0
+

@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Sun, 01 Nov 2026 22:02:29 +0000
+Subject: [PATCH 08/13] README: section on the MiSTer netplay build and its
+ updates, below MesenCE's original text
+---
+ README.md | 35 +++++++++++++++++++++++++++++++++++
+ 1 file changed, 35 insertions(+)
+
+diff --git a/README.md b/README.md
+index 61f4924f..12fe2a2f 100644
+--- a/README.md
++++ b/README.md
+@@ -67,3 +67,38 @@ GNU General Public License for more details.
+ 
+ You should have received a copy of the GNU General Public License
+ along with this program.  If not, see <http://www.gnu.org/licenses/>.
++
++---
++
++## MiSTer netplay (this modified build)
++
++Everything above is MesenCE's original README. This build adds NES netplay that
++is compatible with [NES netplay for MiSTer](https://github.com/vivitheblackmage/misternetplay):
++a PC running this Mesen can play NES games online with a MiSTer FPGA, or with
++another PC, using the same protocol and lobby server. It is an unofficial
++modification, not part of or endorsed by Mesen, MesenCE or MiSTer-devel.
++
++- **Net Play → MiSTer netplay...**: lobby server address, key, player name,
++  input delay, the room list, Host, Join, and direct IP.
++- The netplay code is in `Core/Netplay/Mister/`, the window in
++  `UI/Windows/MisterNetplayWindow.axaml`, the sockets in `Utilities/UdpSocket.*`.
++
++### Updates
++
++- **Player 2's controller always reaches the game.** Mesen has no controller on
++  port 2 by default, so when Mesen was player 2, its own input never reached the
++  game in Mesen while the other side applied it, and the two games drifted
++  apart once player 2's input mattered (seen in Gun.Smoke co-op after about 30
++  seconds). During a session, ports 1 and 2 are now standard controllers, the
++  expansion port and the automatic input configuration are off, and the
++  settings are restored afterwards.
++- **A second Join or Host no longer ends the running session** (a double click
++  used to make the other player see you leave).
++- **Windows build:** the sources are in the Visual Studio projects; the socket
++  code is in `Utilities` so `Core` stays free of `windows.h`.
++- **Steady frame pacing:** the frame limiter uses a monotonic clock
++  (`Utilities/Timer`); the system clock can jump and stalled emulation for
++  seconds.
++- **First version:** lockstep netplay with fixed input delay, a netplay-server
++  lobby with hole punching and relay fallback, direct IP, and downloading a
++  room's game from the server.
+-- 
+2.43.0
+

@@ -1,0 +1,94 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Sat, 28 Nov 2026 12:36:31 +0000
+Subject: [PATCH] MiSTer netplay: Satellaview, the server's broadcast at the
+ MiSTer's pace (200 frames a second, a program's fast channels faster) and a
+ packet whole before the next (the BIOS hung before a downloaded program, or
+ broke off with error 21)
+---
+ Core/SNES/Coprocessors/BSX/BsxSatellaview.cpp | 35 +++++++++++++++++++
+ Core/SNES/Coprocessors/BSX/BsxSatellaview.h   |  2 ++
+ Core/SNES/Coprocessors/BSX/BsxStream.cpp      |  6 +++-
+ 3 files changed, 42 insertions(+), 1 deletion(-)
+
+diff --git a/Core/SNES/Coprocessors/BSX/BsxSatellaview.cpp b/Core/SNES/Coprocessors/BSX/BsxSatellaview.cpp
+index 1affd98e..855bd57a 100644
+--- a/Core/SNES/Coprocessors/BSX/BsxSatellaview.cpp
++++ b/Core/SNES/Coprocessors/BSX/BsxSatellaview.cpp
+@@ -97,8 +97,43 @@ void BsxSatellaview::Write(uint32_t addr, uint8_t value)
+ 	}
+ }
+ 
++// The MiSTer netplay server's broadcast (MisterBsx) at the pace the MiSTer's
++// Main gives it: 200 frames a second, as fast as Mesen's 1000 the BIOS hung in
++// its sound handshake before a downloaded program started ($FE to the APU,
++// waiting for $BBAA at $80:BC99: the paper, articles, magazines, news after
++// "Receive program?" with a returning player's save), at 200 it starts every
++// time; a running program's fast channels on stream 2 ($3000-$3FFE) faster.
++void BsxSatellaview::ProcessNetplayClocks()
++{
++	uint64_t now = _memoryManager->GetMasterClock();
++	for(int s = 0; s < 2; s++) {
++		if(!_stream[s].NeedUpdate()) {
++			_streamClock[s] = now;
++			continue;
++		}
++		uint16_t ch = _stream[s].GetChannel();
++		uint32_t perSecond = s == 1 && ch >= 0x3000 && ch <= 0x3FFE ? 4000 : 200;
++		uint64_t clocksPerFrame = _console->GetMasterClockRate() / perSecond;
++		if(_streamClock[s] > now) _streamClock[s] = now;
++		uint64_t gap = now - _streamClock[s];
++		while(gap >= clocksPerFrame) {
++			if(!_stream[s].FillQueues()) {
++				gap = 0;
++				break;
++			}
++			gap -= clocksPerFrame;
++		}
++		_streamClock[s] = now - gap;
++	}
++	_prevMasterClock = now;
++}
++
+ void BsxSatellaview::ProcessClocks()
+ {
++	if(MisterBsx::Active()) {
++		ProcessNetplayClocks();
++		return;
++	}
+ 	if(_stream[0].NeedUpdate() || _stream[1].NeedUpdate()) {
+ 		uint64_t gap = _memoryManager->GetMasterClock() - _prevMasterClock;
+ 		uint64_t clocksPerFrame = _console->GetMasterClockRate() / 1000; //1000 frames/sec (224kbits/sec)
+diff --git a/Core/SNES/Coprocessors/BSX/BsxSatellaview.h b/Core/SNES/Coprocessors/BSX/BsxSatellaview.h
+index be0c4ab4..b2748761 100644
+--- a/Core/SNES/Coprocessors/BSX/BsxSatellaview.h
++++ b/Core/SNES/Coprocessors/BSX/BsxSatellaview.h
+@@ -20,6 +20,8 @@ private:
+ 	int64_t _customDate;
+ 
+ 	uint64_t _prevMasterClock;
++	uint64_t _streamClock[2] = {};   // the MiSTer netplay server's broadcast: each stream's own pace (not saved)
++	void ProcessNetplayClocks();
+ 
+ 	void ProcessClocks();
+ 
+diff --git a/Core/SNES/Coprocessors/BSX/BsxStream.cpp b/Core/SNES/Coprocessors/BSX/BsxStream.cpp
+index 66ec4e16..c3881fb6 100644
+--- a/Core/SNES/Coprocessors/BSX/BsxStream.cpp
++++ b/Core/SNES/Coprocessors/BSX/BsxStream.cpp
+@@ -125,7 +125,11 @@ uint8_t BsxStream::GetPrefixCount()
+ 		return 0;
+ 	}
+ 
+-	if(_prefixQueueLength == 0 && _dataQueueLength == 0) {
++	// (the MiSTer netplay server's broadcast comes at the MiSTer's pace, 200
++	// frames a second, so the BIOS reads the queue empty while the packet still
++	// has frames to come: the next one only once all of it is there, as the
++	// MiSTer's feed does; else a download breaks off with error 21)
++	if(_prefixQueueLength == 0 && _dataQueueLength == 0 && !(MisterBsx::Active() && _queueLength > 0)) {
+ 		//Queue is empty, try to load in new data
+ 		_fileOffset = 0;
+ 		if(_channel == 0) {
+-- 
+2.43.0
+

@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Fri, 18 Dec 2026 18:35:20 +0000
+Subject: [PATCH 40/40] Satellaview: the live channel is fetched between the
+ words over HTTP, so a server started anew gets its real-time channel back
+ while Link walks
+---
+ Core/Netplay/Mister/MnpBsxNet.cpp | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/Core/Netplay/Mister/MnpBsxNet.cpp b/Core/Netplay/Mister/MnpBsxNet.cpp
+index 50b5136f..fa9325b8 100644
+--- a/Core/Netplay/Mister/MnpBsxNet.cpp
++++ b/Core/Netplay/Mister/MnpBsxNet.cpp
+@@ -426,6 +426,11 @@ void MnpBsxNet::Run()
+ 			// taken, or refused as any answer is (too fast: the server counts it
+ 			// taken); by its own number, as a new offer may have come meanwhile
+ 			while(!_rtWords.empty() && (int32_t)(_rtWords.front().first - id) <= 0) _rtWords.pop_front();
++			// the live channel is due: it first, then on with the words. A program can make
++			// words faster than HTTP takes them (a walking player: one a frame), and the
++			// answer also has the new offer after a G: without it they went this way for good
++			auto at = std::chrono::steady_clock::now();
++			if(_liveLci && at >= nextLive && at - _liveAsked < std::chrono::milliseconds(LIVE_IDLE_MS)) break;
+ 		}
+ 		// a live channel, again and again while it is read (not the real-time
+ 		// channel while its UDP is up: the server pushes it); with rt=1, so a
+-- 
+2.43.0
+

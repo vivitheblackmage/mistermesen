@@ -1,0 +1,682 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Mon, 02 Nov 2026 18:56:53 +0000
+Subject: [PATCH 09/13] MiSTer netplay window: clearer layout, games are found
+ and loaded by themselves
+
+- A status bar at the top: a coloured dot, what is happening (not playing,
+  connecting, waiting for a player, playing, problem) and Stop.
+- Server, key, name, delay and the direct option fold away under "Server and
+  player" once they are filled in; the key is hidden.
+- The room list refreshes itself every 3 seconds and shows player, game and
+  whether the game is loaded or on the server. Join (or a double click) needs
+  no game loaded first: Mesen uses the loaded game, the server's copy, a recent
+  game or its folder, or the new "Game folder" setting, all checked by md5,
+  and asks for the file only when it finds none.
+- "Host a game" offers the loaded game, the server's games, recent games and
+  "Choose a file...".
+- Direct IP folds away under "Direct connection (no server)".
+---
+ UI/Config/MisterNetplayConfig.cs        |   1 +
+ UI/Windows/MisterNetplayWindow.axaml    |  98 +++---
+ UI/Windows/MisterNetplayWindow.axaml.cs | 383 +++++++++++++++++++-----
+ 3 files changed, 376 insertions(+), 106 deletions(-)
+
+diff --git a/UI/Config/MisterNetplayConfig.cs b/UI/Config/MisterNetplayConfig.cs
+index 5a66327a..fb2e114b 100644
+--- a/UI/Config/MisterNetplayConfig.cs
++++ b/UI/Config/MisterNetplayConfig.cs
+@@ -13,5 +13,6 @@ namespace Mesen.Config
+ 		[Reactive] public bool Direct { get; set; } = true;     // try a direct connection (hole punching)
+ 		[Reactive] public UInt16 Port { get; set; } = 7845;      // direct IP: the host's UDP port
+ 		[Reactive] public string JoinAddress { get; set; } = ""; // direct IP: the host's address
++		[Reactive] public string GameFolder { get; set; } = "";  // searched for a room's game (same md5)
+ 	}
+ }
+diff --git a/UI/Windows/MisterNetplayWindow.axaml b/UI/Windows/MisterNetplayWindow.axaml
+index 964c11ca..176b73c7 100644
+--- a/UI/Windows/MisterNetplayWindow.axaml
++++ b/UI/Windows/MisterNetplayWindow.axaml
+@@ -6,60 +6,90 @@
+ 	xmlns:c="using:Mesen.Controls"
+ 	xmlns:cfg="using:Mesen.Config"
+ 	xmlns:w="using:Mesen.Windows"
+-	mc:Ignorable="d" d:DesignWidth="560" d:DesignHeight="470"
++	mc:Ignorable="d" d:DesignWidth="600" d:DesignHeight="520"
+ 	x:Class="Mesen.Windows.MisterNetplayWindow"
+ 	x:DataType="cfg:MisterNetplayConfig"
+-	Width="560" Height="470"
++	Width="600" Height="540" MinWidth="480" MinHeight="420"
+ 	Title="MiSTer netplay"
+ >
+-	<DockPanel Margin="8">
+-		<Border DockPanel.Dock="Bottom" Margin="0,8,0,0" Padding="4" BorderThickness="1" BorderBrush="Gray">
+-			<TextBlock Name="txtStatus" TextWrapping="Wrap" Text="Not connected" />
++	<DockPanel Margin="10">
++		<!-- Status: what is happening now, and Stop -->
++		<Border DockPanel.Dock="Top" Padding="8" CornerRadius="4" BorderThickness="1" BorderBrush="Gray" Margin="0,0,0,8">
++			<DockPanel>
++				<Button DockPanel.Dock="Right" Name="btnStop" Content="Stop" Click="Stop_OnClick" MinWidth="70" HorizontalContentAlignment="Center" />
++				<Ellipse DockPanel.Dock="Left" Name="dotStatus" Width="12" Height="12" Fill="Gray" Margin="0,0,8,0" VerticalAlignment="Center" />
++				<StackPanel VerticalAlignment="Center">
++					<TextBlock Name="txtState" FontWeight="Bold" Text="Not playing" />
++					<TextBlock Name="txtStatus" TextWrapping="Wrap" Foreground="Gray" Text="" />
++				</StackPanel>
++			</DockPanel>
+ 		</Border>
+ 
+-		<StackPanel Spacing="6">
+-			<TextBlock Text="Lobby server" FontWeight="Bold" />
+-			<Grid ColumnDefinitions="Auto,2*,Auto,1*" RowDefinitions="Auto,Auto,Auto">
++		<!-- First-time setup -->
++		<Expander DockPanel.Dock="Top" Name="expSettings" Header="Server and player" HorizontalAlignment="Stretch" Margin="0,0,0,8">
++			<Grid ColumnDefinitions="Auto,2*,Auto,1*" RowDefinitions="Auto,Auto,Auto,Auto">
+ 				<TextBlock Grid.Row="0" Grid.Column="0" Text="Server" VerticalAlignment="Center" Margin="0,0,6,0" />
+ 				<TextBox Grid.Row="0" Grid.Column="1" Text="{Binding Server}" Watermark="address:7845" />
+ 				<TextBlock Grid.Row="0" Grid.Column="2" Text="Key" VerticalAlignment="Center" Margin="10,0,6,0" />
+-				<TextBox Grid.Row="0" Grid.Column="3" Text="{Binding Key}" />
++				<TextBox Grid.Row="0" Grid.Column="3" Text="{Binding Key}" PasswordChar="•" />
+ 
+-				<TextBlock Grid.Row="1" Grid.Column="0" Text="Name" VerticalAlignment="Center" Margin="0,4,6,0" />
+-				<TextBox Grid.Row="1" Grid.Column="1" Text="{Binding Name}" Margin="0,4,0,0" Watermark="shown in the room list" />
+-				<TextBlock Grid.Row="1" Grid.Column="2" Text="Delay" VerticalAlignment="Center" Margin="10,4,6,0" />
++				<TextBlock Grid.Row="1" Grid.Column="0" Text="Your name" VerticalAlignment="Center" Margin="0,4,6,0" />
++				<TextBox Grid.Row="1" Grid.Column="1" Text="{Binding Name}" Margin="0,4,0,0" Watermark="shown in the room list" MaxLength="16" />
++				<TextBlock Grid.Row="1" Grid.Column="2" Text="Delay" VerticalAlignment="Center" Margin="10,4,6,0" ToolTip.Tip="Frames of input delay (2-15). 3-6 over the internet. The host's value is used." />
+ 				<c:MesenNumericTextBox Grid.Row="1" Grid.Column="3" Value="{Binding Delay}" Min="2" Max="15" Margin="0,4,0,0" />
+ 
+-				<CheckBox Grid.Row="2" Grid.Column="1" Grid.ColumnSpan="3" IsChecked="{Binding Direct}" Content="Connect directly to the other player when possible" Margin="0,4,0,0" />
++				<TextBlock Grid.Row="2" Grid.Column="0" Text="Game folder" VerticalAlignment="Center" Margin="0,4,6,0" ToolTip.Tip="Where Mesen looks for a room's game (the same file as the host's)" />
++				<DockPanel Grid.Row="2" Grid.Column="1" Grid.ColumnSpan="3" Margin="0,4,0,0">
++					<Button DockPanel.Dock="Right" Content="..." Click="BrowseFolder_OnClick" Margin="4,0,0,0" />
++					<TextBox Text="{Binding GameFolder}" Watermark="optional: your NES games folder" />
++				</DockPanel>
++
++				<CheckBox Grid.Row="3" Grid.Column="1" Grid.ColumnSpan="3" IsChecked="{Binding Direct}" Content="Connect directly to the other player when possible" Margin="0,4,0,0" />
+ 			</Grid>
++		</Expander>
+ 
+-			<DockPanel>
+-				<TextBlock DockPanel.Dock="Left" Text="Rooms" FontWeight="Bold" VerticalAlignment="Center" />
+-				<Button DockPanel.Dock="Right" Content="Refresh" Click="Refresh_OnClick" />
++		<!-- Direct IP, without a server -->
++		<Expander DockPanel.Dock="Bottom" Header="Direct connection (no server)" HorizontalAlignment="Stretch" Margin="0,8,0,0">
++			<StackPanel Spacing="6">
++				<StackPanel Orientation="Horizontal" Spacing="6">
++					<Button Name="btnHostDirect" Content="Host the loaded game" Click="HostDirect_OnClick" />
++					<TextBlock Text="on UDP port" VerticalAlignment="Center" />
++					<c:MesenNumericTextBox Value="{Binding Port}" Min="1" Max="65535" Width="70" />
++					<TextBlock Text="(forward it in your router)" VerticalAlignment="Center" Foreground="Gray" />
++				</StackPanel>
++				<StackPanel Orientation="Horizontal" Spacing="6">
++					<Button Name="btnJoinDirect" Content="Join" Click="JoinDirect_OnClick" />
++					<TextBlock Text="host's address" VerticalAlignment="Center" />
++					<TextBox Text="{Binding JoinAddress}" Width="180" Watermark="address or address:port" />
++					<TextBlock Text="(load the same game first)" VerticalAlignment="Center" Foreground="Gray" />
++				</StackPanel>
++			</StackPanel>
++		</Expander>
++
++		<!-- The lobby -->
++		<DockPanel>
++			<DockPanel DockPanel.Dock="Top" Margin="0,0,0,4">
++				<Button DockPanel.Dock="Right" Name="btnHost" Content="Host a game ▾" Click="Host_OnClick" Margin="6,0,0,0" />
++				<Button DockPanel.Dock="Right" Name="btnJoin" Content="Join" Click="Join_OnClick" MinWidth="70" HorizontalContentAlignment="Center" />
++				<TextBlock Text="Rooms" FontWeight="Bold" VerticalAlignment="Center" />
+ 				<TextBlock Name="txtRooms" Margin="10,0" VerticalAlignment="Center" Foreground="Gray" />
+ 			</DockPanel>
+-			<ListBox Name="lstRooms" Height="150" DoubleTapped="Rooms_OnDoubleTapped">
++			<Grid DockPanel.Dock="Top" ColumnDefinitions="2*,3*,2*" Margin="6,0,6,2">
++				<TextBlock Grid.Column="0" Text="Player" Foreground="Gray" />
++				<TextBlock Grid.Column="1" Text="Game" Foreground="Gray" />
++				<TextBlock Grid.Column="2" Text="" Foreground="Gray" />
++			</Grid>
++			<ListBox Name="lstRooms" DoubleTapped="Rooms_OnDoubleTapped" SelectionChanged="Rooms_OnSelectionChanged">
+ 				<ListBox.ItemTemplate>
+ 					<DataTemplate x:DataType="w:MisterNetplayRoom">
+-						<TextBlock Text="{Binding Display}" />
++						<Grid ColumnDefinitions="2*,3*,2*">
++							<TextBlock Grid.Column="0" Text="{Binding Who}" TextTrimming="CharacterEllipsis" />
++							<TextBlock Grid.Column="1" Text="{Binding Game}" TextTrimming="CharacterEllipsis" />
++							<TextBlock Grid.Column="2" Text="{Binding Note}" Foreground="Gray" TextTrimming="CharacterEllipsis" />
++						</Grid>
+ 					</DataTemplate>
+ 				</ListBox.ItemTemplate>
+ 			</ListBox>
+-			<StackPanel Orientation="Horizontal" Spacing="6">
+-				<Button Name="btnJoin" Content="Join selected room" Click="Join_OnClick" />
+-				<Button Name="btnHost" Content="Host the loaded game" Click="Host_OnClick" />
+-				<Button Name="btnStop" Content="Stop" Click="Stop_OnClick" />
+-			</StackPanel>
+-
+-			<TextBlock Text="Direct IP (no server)" FontWeight="Bold" Margin="0,6,0,0" />
+-			<StackPanel Orientation="Horizontal" Spacing="6">
+-				<TextBlock Text="Port" VerticalAlignment="Center" />
+-				<c:MesenNumericTextBox Value="{Binding Port}" Min="1" Max="65535" Width="70" />
+-				<Button Name="btnHostDirect" Content="Host" Click="HostDirect_OnClick" />
+-				<TextBlock Text="Host's address" VerticalAlignment="Center" Margin="12,0,0,0" />
+-				<TextBox Text="{Binding JoinAddress}" Width="140" />
+-				<Button Name="btnJoinDirect" Content="Join" Click="JoinDirect_OnClick" />
+-			</StackPanel>
+-		</StackPanel>
++		</DockPanel>
+ 	</DockPanel>
+ </Window>
+diff --git a/UI/Windows/MisterNetplayWindow.axaml.cs b/UI/Windows/MisterNetplayWindow.axaml.cs
+index 2da4bec2..5c99b066 100644
+--- a/UI/Windows/MisterNetplayWindow.axaml.cs
++++ b/UI/Windows/MisterNetplayWindow.axaml.cs
+@@ -1,7 +1,9 @@
+ using Avalonia;
+ using Avalonia.Controls;
++using Avalonia.Controls.Shapes;
+ using Avalonia.Interactivity;
+ using Avalonia.Markup.Xaml;
++using Avalonia.Media;
+ using Avalonia.Threading;
+ using Mesen.Config;
+ using Mesen.Interop;
+@@ -14,32 +16,41 @@ using System.Linq;
+ using System.Net.Http;
+ using System.Security.Cryptography;
+ using System.Threading.Tasks;
++using Path = System.IO.Path;
+ 
+ namespace Mesen.Windows
+ {
+ 	// A room on the netplay-server (one line of /rooms)
+ 	public class MisterNetplayRoom
+ 	{
+-		public string Id = "";
+-		public string State = "";
+-		public string Md5 = "";
+-		public string Host = "";
+-		public string Game = "";
+-		public string Opponent = "";
+-		public string Display { get; set; } = "";
++		public string Id { get; set; } = "";
++		public string State { get; set; } = "";
++		public string Md5 { get; set; } = "";
++		public string Host { get; set; } = "";
++		public string Game { get; set; } = "";
++		public string Opponent { get; set; } = "";
++		public string Who { get; set; } = "";
++		public string Note { get; set; } = "";
+ 	}
+ 
+ 	// NES netplay with MiSTer and other Mesens, through a netplay-server lobby
+-	// or direct IP (Core/Netplay/Mister).
++	// or direct IP (Core/Netplay/Mister). Joining or hosting loads the game by
++	// itself: the loaded game, the server's copy, a recent game, the game
++	// folder, or a file the player picks (always checked by md5).
+ 	public class MisterNetplayWindow : MesenWindow
+ 	{
+ 		private static MisterNetplayWindow? _instance;
+ 
+ 		private static readonly HttpClient _http = new HttpClient() { Timeout = TimeSpan.FromSeconds(5) };
++		private static readonly Dictionary<string, (long size, DateTime time, string md5)> _md5Cache = new();
++
+ 		private readonly ObservableCollection<MisterNetplayRoom> _rooms = new();
+ 		private Dictionary<string, string> _serverGames = new(); // md5 -> file name on the server
+-		private readonly DispatcherTimer _timer;
++		private readonly DispatcherTimer _statusTimer;
++		private readonly DispatcherTimer _roomTimer;
+ 		private bool _busy = false;
++		private string _busyText = "";
++		private bool _refreshing = false;
+ 
+ 		private MisterNetplayConfig Cfg => (MisterNetplayConfig)DataContext!;
+ 
+@@ -61,10 +72,17 @@ namespace Mesen.Windows
+ 		{
+ 			InitializeComponent();
+ 			this.GetControl<ListBox>("lstRooms").ItemsSource = _rooms;
+-			_timer = new DispatcherTimer(TimeSpan.FromMilliseconds(500), DispatcherPriority.Normal, (s, e) => UpdateStatus());
+-			_timer.Start();
+-			Closed += (s, e) => _timer.Stop();
+-			Opened += (s, e) => { UpdateStatus(); if(!string.IsNullOrWhiteSpace(Cfg.Server)) Refresh(); };
++			_statusTimer = new DispatcherTimer(TimeSpan.FromMilliseconds(500), DispatcherPriority.Normal, (s, e) => UpdateStatus());
++			_roomTimer = new DispatcherTimer(TimeSpan.FromSeconds(3), DispatcherPriority.Normal, (s, e) => Refresh());
++			Opened += (s, e) => {
++				// the settings are open until they are filled in once
++				this.GetControl<Expander>("expSettings").IsExpanded = string.IsNullOrWhiteSpace(Cfg.Server) || string.IsNullOrWhiteSpace(Cfg.Name);
++				_statusTimer.Start();
++				_roomTimer.Start();
++				UpdateStatus();
++				Refresh();
++			};
++			Closed += (s, e) => { _statusTimer.Stop(); _roomTimer.Stop(); };
+ 		}
+ 
+ 		private void InitializeComponent()
+@@ -72,22 +90,72 @@ namespace Mesen.Windows
+ 			AvaloniaXamlLoader.Load(this);
+ 		}
+ 
++		// ---------------------------------------------------------------- status
++
+ 		private void UpdateStatus()
+ 		{
+ 			bool active = MisterNetplayApi.MisterNetplayIsActive();
+ 			string status = MisterNetplayApi.GetStatus();
+-			this.GetControl<TextBlock>("txtStatus").Text = active ? status : (string.IsNullOrEmpty(status) ? "Not connected" : status + " (not connected)");
+-			foreach(string b in new[] { "btnJoin", "btnHost", "btnHostDirect", "btnJoinDirect" }) {
+-				this.GetControl<Button>(b).IsEnabled = !active && !_busy;
++			string s = status.StartsWith("Netplay: ") ? status.Substring(9) : status;
++			string lower = s.ToLowerInvariant();
++
++			string state;
++			IBrush color;
++			if(_busy) {
++				state = _busyText;
++				color = Brushes.Orange;
++				s = "";
++			} else if(!active) {
++				bool problem = lower.Length > 0 && !lower.StartsWith("stopped");
++				state = "Not playing";
++				color = problem ? Brushes.IndianRed : Brushes.Gray;
++				if(!problem) s = "Pick a room and click Join, or host a game.";
++			} else if(lower.StartsWith("playing")) {
++				state = "Playing";
++				color = Brushes.LimeGreen;
++			} else if(lower.Contains("lost") || lower.Contains("server:") || lower.Contains("refused") || lower.Contains("rejected") || lower.Contains("desync") || lower.Contains("cannot")) {
++				state = "Problem";
++				color = Brushes.IndianRed;
++			} else if(lower.Contains("waiting for player") || lower.Contains("room open")) {
++				state = "Waiting for a player";
++				color = Brushes.Orange;
++			} else {
++				state = "Connecting";
++				color = Brushes.Orange;
+ 			}
++			this.GetControl<TextBlock>("txtState").Text = state;
++			this.GetControl<TextBlock>("txtStatus").Text = s;
++			this.GetControl<Ellipse>("dotStatus").Fill = color;
++
++			bool idle = !active && !_busy;
++			MisterNetplayRoom? sel = this.GetControl<ListBox>("lstRooms").SelectedItem as MisterNetplayRoom;
++			this.GetControl<Button>("btnJoin").IsEnabled = idle && sel != null && sel.State == "waiting";
++			this.GetControl<Button>("btnHost").IsEnabled = idle;
++			this.GetControl<Button>("btnHostDirect").IsEnabled = idle;
++			this.GetControl<Button>("btnJoinDirect").IsEnabled = idle;
+ 			this.GetControl<Button>("btnStop").IsEnabled = active;
+ 		}
+ 
+-		private void SetStatus(string text)
++		private void Busy(string text)
+ 		{
++			_busy = text.Length > 0;
++			_busyText = text;
++			UpdateStatus();
++		}
++
++		private void Fail(string text)
++		{
++			Busy("");
++			this.GetControl<TextBlock>("txtState").Text = "Not playing";
+ 			this.GetControl<TextBlock>("txtStatus").Text = text;
++			this.GetControl<Ellipse>("dotStatus").Fill = Brushes.IndianRed;
++			_statusTimer.Stop();
++			// show the message for a while before the regular status comes back
++			DispatcherTimer.RunOnce(() => _statusTimer.Start(), TimeSpan.FromSeconds(6));
+ 		}
+ 
++		// ---------------------------------------------------------------- rooms
++
+ 		private string ServerUrl()
+ 		{
+ 			string s = Cfg.Server.Trim();
+@@ -98,48 +166,69 @@ namespace Mesen.Windows
+ 
+ 		private string KeyArg => "key=" + Uri.EscapeDataString(Cfg.Key.Trim().Length > 0 ? Cfg.Key.Trim() : "-");
+ 
+-		private void Refresh_OnClick(object? sender, RoutedEventArgs e) => Refresh();
+-
+ 		private async void Refresh()
+ 		{
++			if(_refreshing) return;
+ 			string url = ServerUrl();
+ 			TextBlock info = this.GetControl<TextBlock>("txtRooms");
+ 			if(url.Length == 0) {
+-				info.Text = "enter the server's address";
++				info.Text = "set the server under \"Server and player\"";
++				_rooms.Clear();
+ 				return;
+ 			}
+-			info.Text = "loading...";
++			_refreshing = true;
+ 			try {
+ 				string rooms = await _http.GetStringAsync($"{url}/rooms?{KeyArg}&core=NES");
+ 				string roms = "";
+ 				try { roms = await _http.GetStringAsync($"{url}/roms?{KeyArg}"); } catch { }
+ 
+-				_serverGames = new();
++				Dictionary<string, string> games = new();
+ 				foreach(string line in roms.Split('\n')) {
+-					// "md5 size name"
+-					string[] f = line.Trim('\r').Split(' ', 3);
+-					if(f.Length == 3 && f[0].Length == 32) _serverGames[f[0]] = f[2];
++					string[] f = line.Trim('\r').Split(' ', 3);   // md5 size name
++					if(f.Length == 3 && f[0].Length == 32) games[f[0]] = f[2];
+ 				}
++				_serverGames = games;
+ 
+ 				string mine = MisterNetplayApi.GetRomMd5();
+-				_rooms.Clear();
++				string? selected = (this.GetControl<ListBox>("lstRooms").SelectedItem as MisterNetplayRoom)?.Id;
++				List<MisterNetplayRoom> list = new();
+ 				foreach(string line in rooms.Split('\n')) {
+-					// id state core md5 name game opponent (tabs)
+-					string[] f = line.Trim('\r').Split('\t');
++					string[] f = line.Trim('\r').Split('\t');      // id state core md5 name game opponent
+ 					if(f.Length < 7 || f[0].Length != 8 || f[3].Length != 32) continue;
+ 					MisterNetplayRoom r = new() { Id = f[0], State = f[1], Md5 = f[3], Host = f[4], Game = f[5], Opponent = f[6] };
+-					string have = r.Md5 == mine ? "loaded" : _serverGames.ContainsKey(r.Md5) ? "from the server" : "need the game";
+-					r.Display = r.State == "waiting"
+-						? $"{r.Host} - {r.Game}   ({have})"
+-						: $"{r.Host} vs {r.Opponent} - {r.Game}   (playing)";
+-					_rooms.Add(r);
++					if(r.State == "waiting") {
++						r.Who = r.Host;
++						r.Note = r.Md5 == mine ? "game loaded" : games.ContainsKey(r.Md5) ? "game on the server" : "join to find the game";
++					} else {
++						r.Who = $"{r.Host} vs {r.Opponent}";
++						r.Note = "playing";
++					}
++					list.Add(r);
++				}
++
++				// keep the list (and the selection) when nothing changed
++				bool same = list.Count == _rooms.Count && list.Zip(_rooms).All(p => p.First.Id == p.Second.Id && p.First.State == p.Second.State && p.First.Note == p.Second.Note);
++				if(!same) {
++					_rooms.Clear();
++					foreach(MisterNetplayRoom r in list) _rooms.Add(r);
++					MisterNetplayRoom? again = _rooms.FirstOrDefault(r => r.Id == selected);
++					if(again != null) this.GetControl<ListBox>("lstRooms").SelectedItem = again;
+ 				}
+-				info.Text = _rooms.Count == 0 ? "no open rooms" : $"{_rooms.Count} room(s)";
++				int waiting = list.Count(r => r.State == "waiting");
++				info.Text = list.Count == 0 ? "no open rooms - host a game to open one" : $"{waiting} open, {list.Count - waiting} playing";
+ 			} catch(Exception ex) {
+ 				info.Text = ex is HttpRequestException hre && hre.StatusCode == System.Net.HttpStatusCode.Forbidden ? "wrong key" : "no answer from the server";
++			} finally {
++				_refreshing = false;
+ 			}
++			UpdateStatus();
+ 		}
+ 
++		private void Rooms_OnSelectionChanged(object? sender, SelectionChangedEventArgs e) => UpdateStatus();
++		private void Rooms_OnDoubleTapped(object? sender, RoutedEventArgs e) => Join_OnClick(sender, e);
++
++		// ---------------------------------------------------------------- start
++
+ 		private bool Start(bool host, string room, string peer, bool useServer)
+ 		{
+ 			if(MisterNetplayApi.MisterNetplayIsActive()) return false;
+@@ -149,21 +238,106 @@ namespace Mesen.Windows
+ 			return ok;
+ 		}
+ 
++		private bool NeedServer()
++		{
++			if(ServerUrl().Length > 0) return true;
++			this.GetControl<Expander>("expSettings").IsExpanded = true;
++			Fail("Enter the server's address and key under \"Server and player\" (or use a direct connection below).");
++			return false;
++		}
++
++		private async void Join_OnClick(object? sender, RoutedEventArgs e)
++		{
++			if(_busy || MisterNetplayApi.MisterNetplayIsActive() || !NeedServer()) return;
++			if(this.GetControl<ListBox>("lstRooms").SelectedItem is not MisterNetplayRoom r || r.State != "waiting") return;
++			if(await LoadGame(r.Md5, r.Game)) {
++				Busy("");
++				Start(false, r.Id, "", true);
++			}
++		}
++
+ 		private void Host_OnClick(object? sender, RoutedEventArgs e)
+ 		{
+-			if(ServerUrl().Length == 0) {
+-				SetStatus("Enter the server's address (or use Direct IP below)");
+-				return;
++			if(_busy || MisterNetplayApi.MisterNetplayIsActive() || !NeedServer()) return;
++			Button btn = (Button)sender!;
++			ContextMenu menu = new();
++			List<object> items = new();
++
++			if(MisterNetplayApi.GetRomMd5().Length == 32) {
++				items.Add(MenuItem("The loaded game: " + EmuApi.GetRomInfo().GetRomName(), () => { Start(true, "", "", true); }));
++			}
++
++			if(_serverGames.Count > 0) {
++				MenuItem server = new() { Header = "From the server" };
++				List<object> sub = new();
++				foreach(KeyValuePair<string, string> g in _serverGames.OrderBy(g => g.Value, StringComparer.OrdinalIgnoreCase)) {
++					string md5 = g.Key, name = Path.GetFileNameWithoutExtension(g.Value);
++					sub.Add(MenuItem(name, () => HostGame(md5, name)));
++				}
++				server.ItemsSource = sub;
++				items.Add(server);
++			}
++
++			List<RecentItem> recent = ConfigManager.Config.RecentFiles.Items
++				.Where(i => !i.RomFile.Compressed && i.RomFile.Exists && i.RomFile.Path.EndsWith(".nes", StringComparison.OrdinalIgnoreCase))
++				.Take(10).ToList();
++			if(recent.Count > 0) {
++				MenuItem rec = new() { Header = "Recent games" };
++				rec.ItemsSource = recent.Select(i => (object)MenuItem(Path.GetFileNameWithoutExtension(i.RomFile.Path), () => HostFile(i.RomFile.Path))).ToList();
++				items.Add(rec);
++			}
++
++			items.Add(MenuItem("Choose a file...", async () => {
++				string? file = await FileDialogHelper.OpenFile(null, this, FileDialogHelper.NesExt);
++				if(file != null) HostFile(file);
++			}));
++
++			menu.ItemsSource = items;
++			btn.ContextMenu = menu;
++			menu.Open(btn);
++		}
++
++		private static MenuItem MenuItem(string header, Action onClick)
++		{
++			MenuItem m = new() { Header = header };
++			m.Click += (s, e) => onClick();
++			return m;
++		}
++
++		private async void HostGame(string md5, string name)
++		{
++			if(await LoadGame(md5, name)) {
++				Busy("");
++				Start(true, "", "", true);
+ 			}
+-			Start(true, "", "", true);
+ 		}
+ 
+-		private void HostDirect_OnClick(object? sender, RoutedEventArgs e) => Start(true, "", "", false);
++		private async void HostFile(string path)
++		{
++			Busy("Loading " + Path.GetFileNameWithoutExtension(path) + "...");
++			if(await LoadFile(path, null)) {
++				Busy("");
++				Start(true, "", "", true);
++			}
++		}
++
++		private void HostDirect_OnClick(object? sender, RoutedEventArgs e)
++		{
++			if(MisterNetplayApi.GetRomMd5().Length != 32) {
++				Fail("Load an NES game first (File > Open).");
++				return;
++			}
++			Start(true, "", "", false);
++		}
+ 
+ 		private void JoinDirect_OnClick(object? sender, RoutedEventArgs e)
+ 		{
+ 			if(Cfg.JoinAddress.Trim().Length == 0) {
+-				SetStatus("Enter the host's address");
++				Fail("Enter the host's address.");
++				return;
++			}
++			if(MisterNetplayApi.GetRomMd5().Length != 32) {
++				Fail("Load the same game as the host first (File > Open).");
+ 				return;
+ 			}
+ 			Start(false, "", Cfg.JoinAddress.Trim(), false);
+@@ -175,45 +349,110 @@ namespace Mesen.Windows
+ 			UpdateStatus();
+ 		}
+ 
+-		private void Rooms_OnDoubleTapped(object? sender, RoutedEventArgs e) => Join_OnClick(sender, e);
++		private async void BrowseFolder_OnClick(object? sender, RoutedEventArgs e)
++		{
++			string? folder = await FileDialogHelper.OpenFolder(this);
++			if(folder != null) Cfg.GameFolder = folder;
++		}
+ 
+-		private async void Join_OnClick(object? sender, RoutedEventArgs e)
++		// ---------------------------------------------------------------- finding the game
++
++		// Makes the game with this md5 the loaded one: already loaded, the server's
++		// copy, a recent game or the game folder, or a file the player picks.
++		private async Task<bool> LoadGame(string md5, string name)
+ 		{
+-			if(_busy || MisterNetplayApi.MisterNetplayIsActive()) return;
+-			if(this.GetControl<ListBox>("lstRooms").SelectedItem is not MisterNetplayRoom r) {
+-				SetStatus("Select a room first");
+-				return;
++			if(MisterNetplayApi.GetRomMd5() == md5) return true;
++
++			string? path = null;
++			try {
++				if(_serverGames.TryGetValue(md5, out string? file)) {
++					Busy($"Downloading {name}...");
++					path = await Download(file, md5);
++				} else {
++					Busy($"Looking for {name}...");
++					List<string> folders = new();
++					if(Cfg.GameFolder.Trim().Length > 0) folders.Add(Cfg.GameFolder.Trim());
++					List<string> recent = ConfigManager.Config.RecentFiles.Items.Where(i => !i.RomFile.Compressed).Select(i => i.RomFile.Path).ToList();
++					path = await Task.Run(() => FindLocal(md5, name, recent, folders));
++				}
++			} catch(Exception ex) {
++				Fail($"Could not get {name}: {ex.Message}");
++				return false;
+ 			}
+-			if(r.State != "waiting") {
+-				SetStatus("That room is already playing");
+-				return;
++
++			if(path == null) {
++				Busy("");
++				this.GetControl<TextBlock>("txtStatus").Text = $"Pick your copy of {name} (it must be the same file as the host's).";
++				path = await FileDialogHelper.OpenFile(Cfg.GameFolder.Trim().Length > 0 ? Cfg.GameFolder.Trim() : null, this, FileDialogHelper.NesExt);
++				if(path == null) { UpdateStatus(); return false; }
++				if(Md5OfFile(path) != md5) {
++					Fail($"That file is a different version of {name} (not the same file as the host's).");
++					return false;
++				}
++			}
++			Busy($"Loading {name}...");
++			return await LoadFile(path, md5);
++		}
++
++		private async Task<bool> LoadFile(string path, string? md5)
++		{
++			bool loaded = await Task.Run(() => EmuApi.LoadRom(path, null));
++			for(int i = 0; loaded && i < 30 && MisterNetplayApi.GetRomMd5().Length != 32; i++) await Task.Delay(100);
++			string now = MisterNetplayApi.GetRomMd5();
++			if(!loaded || now.Length != 32 || (md5 != null && now != md5)) {
++				Fail("Could not load " + Path.GetFileName(path) + " (only NES games).");
++				return false;
++			}
++			ConfigManager.Config.RecentFiles.AddRecentFile(path, null);
++			return true;
++		}
++
++		private static string? FindLocal(string md5, string name, List<string> recentFiles, List<string> folders)
++		{
++			List<string> candidates = new();
++			candidates.AddRange(recentFiles.Where(f => f.EndsWith(".nes", StringComparison.OrdinalIgnoreCase)));
++			foreach(string dir in recentFiles.Select(f => Path.GetDirectoryName(f) ?? "").Where(d => d.Length > 0).Distinct()) {
++				candidates.AddRange(SafeFiles(dir, false));
++			}
++			foreach(string dir in folders) candidates.AddRange(SafeFiles(dir, true));
++
++			// files named like the game first: usually the right one, without hashing everything
++			string key = new string(name.ToLowerInvariant().Where(char.IsLetterOrDigit).ToArray());
++			IEnumerable<string> ordered = candidates.Distinct()
++				.OrderBy(f => new string(Path.GetFileNameWithoutExtension(f).ToLowerInvariant().Where(char.IsLetterOrDigit).ToArray()).Contains(key) ? 0 : 1);
++			foreach(string f in ordered) {
++				if(Md5OfFile(f) == md5) return f;
+ 			}
++			return null;
++		}
+ 
+-			if(MisterNetplayApi.GetRomMd5() != r.Md5) {
+-				// the same game file is needed: get it from the server when it has it
+-				if(!_serverGames.TryGetValue(r.Md5, out string? file)) {
+-					SetStatus($"Load {r.Game} first (the same file as the host), then join");
+-					return;
++		private static IEnumerable<string> SafeFiles(string dir, bool recursive)
++		{
++			try {
++				if(!Directory.Exists(dir)) return Array.Empty<string>();
++				EnumerationOptions o = new() { RecurseSubdirectories = recursive, MaxRecursionDepth = 5, IgnoreInaccessible = true, MatchCasing = MatchCasing.CaseInsensitive };
++				return Directory.EnumerateFiles(dir, "*.nes", o).Take(20000).ToList();
++			} catch {
++				return Array.Empty<string>();
++			}
++		}
++
++		private static string Md5OfFile(string path)
++		{
++			try {
++				FileInfo fi = new(path);
++				if(!fi.Exists || fi.Length > 4 * 1024 * 1024) return "";
++				lock(_md5Cache) {
++					if(_md5Cache.TryGetValue(path, out var c) && c.size == fi.Length && c.time == fi.LastWriteTimeUtc) return c.md5;
+ 				}
+-				_busy = true;
+-				UpdateStatus();
+-				SetStatus($"Downloading {file}...");
+-				try {
+-					string path = await Download(file, r.Md5);
+-					SetStatus($"Loading {file}...");
+-					bool loaded = await Task.Run(() => EmuApi.LoadRom(path, null));
+-					if(!loaded || MisterNetplayApi.GetRomMd5() != r.Md5) {
+-						SetStatus("Could not load the game");
+-						return;
+-					}
+-				} catch(Exception ex) {
+-					SetStatus("Download failed: " + ex.Message);
+-					return;
+-				} finally {
+-					_busy = false;
++				string md5 = Md5Hex(File.ReadAllBytes(path));
++				lock(_md5Cache) {
++					_md5Cache[path] = (fi.Length, fi.LastWriteTimeUtc, md5);
+ 				}
++				return md5;
++			} catch {
++				return "";
+ 			}
+-			Start(false, r.Id, "", true);
+ 		}
+ 
+ 		// The server's game, into <Mesen home>/NetplayGames, checked against its md5
+@@ -225,7 +464,7 @@ namespace Mesen.Windows
+ 			if(safe.Length == 0 || safe.StartsWith(".")) safe = md5 + ".nes";
+ 			string path = Path.Combine(folder, safe);
+ 
+-			if(!File.Exists(path) || Md5Hex(File.ReadAllBytes(path)) != md5) {
++			if(Md5OfFile(path) != md5) {
+ 				byte[] data = await _http.GetByteArrayAsync($"{ServerUrl()}/rom?{KeyArg}&name={Uri.EscapeDataString(file)}");
+ 				if(data.Length > 4 * 1024 * 1024 || Md5Hex(data) != md5) {
+ 					throw new Exception("the file from the server does not match");
+-- 
+2.43.0
+

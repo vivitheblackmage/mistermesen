@@ -1,0 +1,107 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Sat, 05 Dec 2026 18:47:27 +0000
+Subject: [PATCH 32/40] MiSTer netplay: SNES, the CPU leaves reset as the
+ MiSTer core's, and HDMA always loads both indirect address bytes, in a
+ session
+
+- rtl/CPU.vhd P65_RST_CNT, rtl/65C816/P65C816.vhd: the core's 65816
+  fetches its first opcode 14 clocks later than Mesen's model (its reset
+  sequence reads the stack three times and the vector over the bus), with
+  S at $01FD (SP is $0100 in reset; the sequence moves it as three pushes).
+  Mesen's pushed its first bytes at $01FE-$01FF.
+- rtl/CPU.vhd HDS_INIT_IND: the core reads both bytes of an indirect
+  address even for a channel whose line count is 0 (HDMA_CH_RUN is not yet
+  cleared when it looks), at the frame's set-up and on a line; Mesen's
+  read one. Pocky & Rocky's junk channel at FF:FFFF: 8 clocks at each
+  frame's HDMA set-up.
+
+Pocky & Rocky's first 21 frames (230,000 CPU accesses, 7.6 million
+clocks) now land on the core's simulation access for access from the
+reset on; the first difference after that is the sound CPU answering
+the game's handshake one wait-loop iteration later in Mesen. Super Mario
+World, Super Mario Kart and Pocky & Rocky still match the core on every
+exact and moved frame; the real MiSTer's recordings replay as before.
+---
+ Core/SNES/SnesConsole.cpp       | 15 +++++++++++++++
+ Core/SNES/SnesConsole.h         |  1 +
+ Core/SNES/SnesDmaController.cpp |  6 ++++--
+ 3 files changed, 20 insertions(+), 2 deletions(-)
+
+diff --git a/Core/SNES/SnesConsole.cpp b/Core/SNES/SnesConsole.cpp
+index b7d7eef8..c01e4f3c 100644
+--- a/Core/SNES/SnesConsole.cpp
++++ b/Core/SNES/SnesConsole.cpp
+@@ -1,4 +1,5 @@
+ #include "pch.h"
++#include "Netplay/Mister/MisterPowerOn.h"
+ #include "SNES/SnesConsole.h"
+ #include "SNES/SnesCpu.h"
+ #include "SNES/SnesPpu.h"
+@@ -105,6 +106,19 @@ void SnesConsole::Reset()
+ 
+ 	//After reset, run the PPU/etc ahead of the CPU (simulates delay CPU takes to get out of reset)
+ 	_memoryManager->IncMasterClockStartup();
++	LeaveResetAsMister();
++}
++
++// MiSTer netplay, a session (MisterPowerOn::CoreTiming): the core's 65816 fetches its first opcode 14
++// clocks later than Mesen's (its reset: rtl/CPU.vhd P65_RST_CNT, then rtl/65C816/P65C816.vhd's reset
++// sequence reading the stack three times and the vector), with S at $01FD (SP is $0100 in reset, the
++// sequence moves it as three pushes)
++void SnesConsole::LeaveResetAsMister()
++{
++	if(MisterPowerOn::CoreTiming) {
++		_cpu->GetState().SP = 0x1FD;
++		_memoryManager->IncMasterClockBy(14);
++	}
+ }
+ 
+ LoadRomResult SnesConsole::LoadRom(VirtualFile& romFile)
+@@ -142,6 +156,7 @@ LoadRomResult SnesConsole::LoadRom(VirtualFile& romFile)
+ 
+ 		//After power on, run the PPU/etc ahead of the CPU (simulates delay CPU takes to get out of reset)
+ 		_memoryManager->IncMasterClockStartup();
++		LeaveResetAsMister();
+ 
+ 		loadResult = LoadRomResult::Success;
+ 	}
+diff --git a/Core/SNES/SnesConsole.h b/Core/SNES/SnesConsole.h
+index 1a31fd86..65548b88 100644
+--- a/Core/SNES/SnesConsole.h
++++ b/Core/SNES/SnesConsole.h
+@@ -63,6 +63,7 @@ private:
+ 	bool _frameRunning = false;
+ 
+ 	void UpdateRegion();
++	void LeaveResetAsMister();
+ 	bool LoadSpcFile(VirtualFile& romFile);
+ 
+ public:
+diff --git a/Core/SNES/SnesDmaController.cpp b/Core/SNES/SnesDmaController.cpp
+index 638273e5..d971bc0c 100644
+--- a/Core/SNES/SnesDmaController.cpp
++++ b/Core/SNES/SnesDmaController.cpp
+@@ -225,7 +225,9 @@ bool SnesDmaController::InitHdmaChannels()
+ 				_memoryManager->IncMasterClock4();
+ 				_dmaClockCounter += 8;
+ 
+-				if(!ch.HdmaFinished) {
++				//MiSTer netplay: the core reads both bytes even so (rtl/CPU.vhd HDS_INIT_IND: the channel's
++				//HDMA_CH_RUN has not yet been cleared when it looks)
++				if(!ch.HdmaFinished || MisterPowerOn::CoreTiming) {
+ 					uint8_t msb = _memoryManager->ReadDma((ch.SrcBank << 16) | ch.HdmaTableAddress++, true);
+ 					_memoryManager->IncMasterClock4();
+ 					_dmaClockCounter += 8;
+@@ -398,7 +400,7 @@ bool SnesDmaController::ProcessHdmaChannels()
+ 
+ 			//"b. If Addressing Mode is Indirect, read two bytes from Address into Indirect Address(and increment Address by two bytes)."
+ 			if(ch.HdmaIndirectAddressing) {
+-				if(ch.HdmaLineCounterAndRepeat == 0 && IsLastActiveHdmaChannel(i)) {
++				if(ch.HdmaLineCounterAndRepeat == 0 && IsLastActiveHdmaChannel(i) && !MisterPowerOn::CoreTiming) {
+ 					//"One oddity: if $43xA is 0 and this is the last active HDMA channel for this scanline, only load one byte for Address,
+ 					//and use the $00 for the low byte.So Address ends up incremented one less than otherwise expected, and one less CPU Cycle is used."
+ 					uint8_t msb = _memoryManager->ReadDma((ch.SrcBank << 16) | ch.HdmaTableAddress++, true);
+-- 
+2.43.0
+

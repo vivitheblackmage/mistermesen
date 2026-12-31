@@ -1,0 +1,136 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Sat, 05 Dec 2026 13:29:08 +0000
+Subject: [PATCH 25/40] MiSTer netplay: SNES, the auto-joypad read at the
+ core's poll during a session; no getenv for MSVC
+
+The core polls for the auto-joypad read every 256 clocks from its reset
+(rtl/CPU.vhd JOY_POLL_CLK); during a session Mesen starts the read at that
+poll, also the one at VBlank's start (MisterPowerOn::JoyPhase 0: Pocky &
+Rocky's wait for $4212 then ends with the core's in its simulation, 128
+clocks later than with Mesen's own phase). MisterSnesCrc reads its test
+variable as MisterNetplay does (MSVC treats getenv's deprecation warning as
+an error).
+---
+ Core/Netplay/Mister/MisterPowerOn.h   |  4 ++++
+ Core/Netplay/Mister/MisterSnesCrc.cpp | 23 +++++++++++++++++++----
+ Core/SNES/InternalRegisters.cpp       | 15 +++++++++++++--
+ Core/SNES/InternalRegisters.h         |  1 +
+ 4 files changed, 37 insertions(+), 6 deletions(-)
+
+diff --git a/Core/Netplay/Mister/MisterPowerOn.h b/Core/Netplay/Mister/MisterPowerOn.h
+index b028b3e0..afb72426 100644
+--- a/Core/Netplay/Mister/MisterPowerOn.h
++++ b/Core/Netplay/Mister/MisterPowerOn.h
+@@ -22,6 +22,10 @@ struct MisterPowerOn
+ 	// as the core's own DMA and HDMA do (even: Mesen's master clock moves in
+ 	// steps of two)
+ 	static inline int DmaPhase = 6;
++	// the core's auto-joypad poll against Mesen's master clock: where (master
++	// clock - JoyPhase) is a multiple of 256 (measured against the core's
++	// simulation: Pocky & Rocky's wait for $4212 then ends with the core's)
++	static inline int JoyPhase = 0;
+ 
+ 	// The fill byte at address a, as SNES.sv's wram_fill_data/aram_fill_data
+ 	static uint8_t Byte(int pattern, uint32_t a)
+diff --git a/Core/Netplay/Mister/MisterSnesCrc.cpp b/Core/Netplay/Mister/MisterSnesCrc.cpp
+index 8416853e..3e9fedf1 100644
+--- a/Core/Netplay/Mister/MisterSnesCrc.cpp
++++ b/Core/Netplay/Mister/MisterSnesCrc.cpp
+@@ -184,6 +184,22 @@ uint32_t _hdmaRead[0x20000];
+ State _s;
+ std::mutex _lock;
+ 
++// getenv without MSVC's deprecation warning (warnings are errors there)
++string Env(const char* name)
++{
++#ifdef _MSC_VER
++	char* v = nullptr;
++	size_t n = 0;
++	if(_dupenv_s(&v, &n, name) || !v) return "";
++	string r = v;
++	free(v);
++	return r;
++#else
++	const char* v = getenv(name);
++	return v ? v : "";
++#endif
++}
++
+ uint16_t Rgb(uint16_t c, uint8_t mb)
+ {
+ 	return (uint16_t)(MisterSnesCrc::Bright(mb, c & 0x1F) | MisterSnesCrc::Bright(mb, (c >> 5) & 0x1F) << 5 | MisterSnesCrc::Bright(mb, (c >> 10) & 0x1F) << 10);
+@@ -315,7 +331,7 @@ void MisterSnesCrc::Enable(Sink sink, bool blend)
+ 	_s.blend = blend;
+ 	_s.dumpFrames = std::move(dumpFrames);
+ 	_s.dumpDir = std::move(dumpDir);
+-	_busLog = getenv("MNP_BUSLOG") != nullptr;
++	_busLog = !Env("MNP_BUSLOG").empty();
+ 	_enabled = true;
+ }
+ 
+@@ -406,9 +422,8 @@ uint32_t _bus0 = 0, _bus1 = 0;
+ void MisterSnesCrc::BusLog(char kind, uint32_t addr, uint8_t value, uint16_t scanline, uint16_t hClock, uint64_t masterClock)
+ {
+ 	if(!_busFile) {
+-		const char* spec = getenv("MNP_BUSLOG");
+-		if(!spec) { _busLog = false; return; }
+-		string sp = spec;
++		string sp = Env("MNP_BUSLOG");
++		if(sp.empty()) { _busLog = false; return; }
+ 		size_t a = sp.find(':'), b = sp.find(':', a + 1);
+ 		_bus0 = (uint32_t)strtoul(sp.substr(0, a).c_str(), nullptr, 10);
+ 		_bus1 = (uint32_t)strtoul(sp.substr(a + 1, b - a - 1).c_str(), nullptr, 10);
+diff --git a/Core/SNES/InternalRegisters.cpp b/Core/SNES/InternalRegisters.cpp
+index c52c73fe..27d0ca88 100644
+--- a/Core/SNES/InternalRegisters.cpp
++++ b/Core/SNES/InternalRegisters.cpp
+@@ -51,11 +51,23 @@ void InternalRegisters::Reset()
+ 	_autoReadPort2Value = 0;
+ }
+ 
++//MiSTer netplay: the core's next auto-read poll after `clock` (its JOY_POLL_CLK counts from reset; Mesen's
++//step 0, 128 clocks before the busy flag, is the core's poll)
++uint64_t InternalRegisters::CoreAutoReadStart(uint64_t clock)
++{
++	uint64_t next = clock + 1;
++	return next + ((uint64_t)(MisterPowerOn::JoyPhase - (int)(next & 0xFF)) & 0xFF);
++}
++
+ void InternalRegisters::SetAutoJoypadReadClock()
+ {
+ 	//Auto-read starts at the first multiple of 256 master clocks after dot 32.5 (hclock 130)
+ 	uint64_t rangeStart = _console->GetMasterClock() + 130;
+ 	_autoReadClockStart = rangeStart + ((rangeStart & 0xFF) ? (256 - (rangeStart & 0xFF)) : 0) - 128;
++	if(MisterPowerOn::CoreTiming) {
++		//MiSTer netplay: the MiSTer SNES core starts it at its first 256-clock poll in VBlank (rtl/CPU.vhd JOY_POLL_CLK)
++		_autoReadClockStart = CoreAutoReadStart(_console->GetMasterClock());
++	}
+ 	_autoReadNextClock = _autoReadClockStart;
+ 	_autoReadDisabled = false;
+ 	_autoReadThisVblank = false;
+@@ -316,8 +328,7 @@ void InternalRegisters::Write(uint16_t addr, uint8_t value)
+ 				//MiSTer netplay: the MiSTer SNES core (rtl/CPU.vhd JOY_POLL_RUN) starts the auto-read whenever
+ 				//it is enabled during VBlank and has not run in it, not only at VBlank's start: at its next
+ 				//256-clock poll (a game that enables it late and waits for $4212 waits that long there too)
+-				uint64_t now = _console->GetMasterClock();
+-				_autoReadClockStart = now + 1 + ((128 - (now + 1)) & 0xFF);
++				_autoReadClockStart = CoreAutoReadStart(_console->GetMasterClock());
+ 				_autoReadNextClock = _autoReadClockStart;
+ 				_autoReadDisabled = false;
+ 			}
+diff --git a/Core/SNES/InternalRegisters.h b/Core/SNES/InternalRegisters.h
+index 3ec36917..a7635525 100644
+--- a/Core/SNES/InternalRegisters.h
++++ b/Core/SNES/InternalRegisters.h
+@@ -54,6 +54,7 @@ public:
+ 	void Reset();
+ 
+ 	void SetAutoJoypadReadClock();
++	uint64_t CoreAutoReadStart(uint64_t clock);
+ 	void ProcessAutoJoypad();
+ 
+ 	__forceinline void ProcessIrqCounters();
+-- 
+2.43.0
+

@@ -1,0 +1,25 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Sat, 05 Dec 2026 16:40:59 +0000
+Subject: [PATCH 29/40] MiSTer netplay: Satellaview, real-time channels: a
+ start value MSVC's warning C4701 asks for
+---
+ Core/Netplay/Mister/MnpBsxNet.cpp | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/Core/Netplay/Mister/MnpBsxNet.cpp b/Core/Netplay/Mister/MnpBsxNet.cpp
+index 8f77e7ad..6c6c4443 100644
+--- a/Core/Netplay/Mister/MnpBsxNet.cpp
++++ b/Core/Netplay/Mister/MnpBsxNet.cpp
+@@ -273,7 +273,7 @@ unsigned MnpBsxNet::Voted()
+ // datagram to its own socket, which it reads and passes over
+ void MnpBsxNet::RtWake()
+ {
+-	uint32_t loopback;
++	uint32_t loopback = 0;   // (set by ParseIPv4; MSVC cannot see that and warns, an error in this build)
+ 	if(_rtSelfPort && UdpSocket::ParseIPv4("127.0.0.1", loopback)) _rtSock.SendTo("w", 1, loopback, _rtSelfPort);
+ }
+ 
+-- 
+2.43.0
+

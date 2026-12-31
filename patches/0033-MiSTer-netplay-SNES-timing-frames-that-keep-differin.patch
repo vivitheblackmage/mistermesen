@@ -1,0 +1,585 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Sat, 05 Dec 2026 23:59:05 +0000
+Subject: [PATCH 33/40] MiSTer netplay: SNES timing frames that keep differing
+ end the session, suspect and saved recordings, pacing
+
+- An SNES session ends with "DESYNC at frame N" when 1800 compared timing
+  frames in a row differ or 90 % of the last 3600 do; a run of 600 or a
+  share of 60 % first saves a suspect recording (once a session).
+- Tools, Netplay, "Save MiSTer netplay recording" saves one at any time.
+- Mesen follows the peer's speed by a fraction of a percent (frame limiter
+  and audio input rate, NES and SNES), so neither side waits for the other.
+- Test options: MNP_RISKY, MNP_PACE, MNP_SPEED, MNP_REALTIME.
+---
+ Core/Netplay/Mister/MisterNetplay.cpp      | 102 +++++++++++++++++++--
+ Core/Netplay/Mister/MisterNetplay.h        |  17 +++-
+ Core/Netplay/Mister/MnpSession.cpp         |  49 +++++++++-
+ Core/Netplay/Mister/MnpSession.h           |  26 ++++++
+ Core/Shared/Audio/SoundResampler.cpp       |   3 +
+ Core/Shared/Emulator.cpp                   |   7 +-
+ Core/Shared/Emulator.h                     |   7 ++
+ Core/Shared/FrameLimiter.h                 |   6 ++
+ InteropDLL/MisterNetplayApiWrapper.cpp     |   6 ++
+ UI/Debugger/Utilities/ContextMenuAction.cs |   1 +
+ UI/Interop/MisterNetplayApi.cs             |   1 +
+ UI/Localization/resources.en.xml           |   1 +
+ UI/Utilities/TestRunner.cs                 |   5 +-
+ UI/ViewModels/MainMenuViewModel.cs         |   6 ++
+ 14 files changed, 224 insertions(+), 13 deletions(-)
+
+diff --git a/Core/Netplay/Mister/MisterNetplay.cpp b/Core/Netplay/Mister/MisterNetplay.cpp
+index 4b78d427..3a5e550c 100644
+--- a/Core/Netplay/Mister/MisterNetplay.cpp
++++ b/Core/Netplay/Mister/MisterNetplay.cpp
+@@ -130,8 +130,24 @@ MisterNetplay::MisterNetplay(Emulator* emu) : _emu(emu)
+ 	string pad = GetEnv("MNP_TESTPAD"), log = GetEnv("MNP_TESTLOG");
+ 	if(!pad.empty()) _testPadSeed = (uint32_t)strtoul(pad.c_str(), nullptr, 10) | 1;
+ 	if(!log.empty()) _testLog = OpenWrite(log);
++	if(string padFile = GetEnv("MNP_TESTPADFILE"); !padFile.empty()) {
++#ifdef _MSC_VER
++		FILE* f = nullptr;
++		if(fopen_s(&f, padFile.c_str(), "r")) f = nullptr;
++#else
++		FILE* f = fopen(padFile.c_str(), "r");
++#endif
++		unsigned fr, j1, j2;
++		while(f && ReadPadLine(f, &fr, &j1, &j2)) _testPads.emplace_back(fr, (uint16_t)j1, (uint16_t)j2);
++		if(f) fclose(f);
++	}
+ 	_quiet = !GetEnv("MNP_QUIET").empty();
+-	_desyncAt = (uint32_t)strtoul(GetEnv("MNP_TESTDESYNC").c_str(), nullptr, 10);
++	_pacing = GetEnv("MNP_PACE") != "off";
++	_testCrc = !GetEnv("MNP_TESTCRC").empty();
++	_testSpeed = strtod(GetEnv("MNP_SPEED").c_str(), nullptr);
++	string desync = GetEnv("MNP_TESTDESYNC");
++	_desyncAt = (uint32_t)strtoul(desync.c_str(), nullptr, 10);
++	if(size_t c = desync.find(':'); c != string::npos) _desyncPad = (uint16_t)strtoul(desync.c_str() + c + 1, nullptr, 16);
+ 	string dump = GetEnv("MNP_DUMPAT");
+ 	if(size_t c = dump.find(':'); c != string::npos) { _dumpAt = (uint32_t)strtoul(dump.c_str(), nullptr, 10); _dumpPath = dump.substr(c + 1); }
+ 	string solo = GetEnv("MNP_SOLO"), hash = GetEnv("MNP_HASHLOG");
+@@ -330,6 +346,9 @@ bool MisterNetplay::Start(const MisterNetplayConfig& cfg)
+ 	_quit = false;
+ 	_sSrvRtt = -1; _sPeerRtt = -1; _sDirect = 0; _sViaServer = 0; _sStalls = 0; _sMargin10 = -1; _sDelay = 0;
+ 	_marginAvg = -1;
++	_peerAheadAvg = -1;
++	_remoteNext = 0;
++	_emu->SetNetplayPace(_testSpeed > 0 ? _testSpeed : 1.0);
+ 	_running = true;
+ 	_emu->RegisterInputProvider(this);
+ 	_thread = std::thread([this]() { Run(); });
+@@ -427,6 +446,13 @@ bool MisterNetplay::IsPad(BaseControlDevice* device)
+ uint16_t MisterNetplay::ReadPad(BaseControlDevice* device)
+ {
+ 	bool snes = _sys == SYS_SNES;
++	if(!_testPads.empty()) {
++		// test: this side's player from an input file, for the frame it will reach
++		uint32_t f = _frame + _sDelay;
++		uint16_t v = 0;
++		for(auto& [fr, j1, j2] : _testPads) { if(fr > f) break; v = _cfg.host ? j1 : j2; }
++		return v;
++	}
+ 	if(_testPadSeed) {
+ 		// test: a different, reproducible pattern on each side, changing every few frames
+ 		uint32_t x = (_frame / 7 + 1) * 2654435761u ^ _testPadSeed * 40503u;
+@@ -527,6 +553,7 @@ void MisterNetplay::FrameCrc(uint32_t frame, uint32_t crc, uint32_t reasons, con
+ 		fflush(_crcLog);
+ 		return;
+ 	}
++	if(_testLog && _testCrc) fprintf(_testLog, "# crc %u %08x %x\n", frame, crc, reasons);
+ 	{
+ 		std::lock_guard<std::mutex> r(_recLock);
+ 		if(frame != _recCrc.size()) return;   // (not this session's frame order)
+@@ -581,7 +608,7 @@ bool MisterNetplay::CrcMatches(uint32_t frame, uint32_t peer)
+ //   MisterSnesCrc::Reason; 0 = exact, 0x80000000 = exact but for where force
+ //   blank changes: both compared), u32 peer crcs, {u32 frame, u32 crc}[n] (the
+ //   other side's CRCs as they came).
+-void MisterNetplay::SaveRecording(const netplay::Session& s, const string& game, const netplay::LocalInfo& li)
++void MisterNetplay::SaveRecording(const netplay::Session& s, const string& game, const netplay::LocalInfo& li, RecKind kind, uint32_t firstGiven)
+ {
+ 	vector<uint16_t> p1, p2;
+ 	vector<uint32_t> crc, reasons;
+@@ -592,8 +619,8 @@ void MisterNetplay::SaveRecording(const netplay::Session& s, const string& game,
+ 	}
+ 	// the first frame whose CRCs differ: the engine's, else from the CRCs
+ 	// both sides have (the peer may have stopped first)
+-	uint32_t first = s.desync_frame();
+-	if(first == UINT32_MAX) {
++	uint32_t first = kind == RecDesync ? s.desync_frame() : firstGiven;
++	if(first == UINT32_MAX && kind == RecDesync) {
+ 		for(auto& e : peer) {
+ 			if(e.first >= crc.size() || e.first >= first) continue;
+ 			bool differs = reasons[e.first] == 0 ? crc[e.first] != e.second
+@@ -613,7 +640,7 @@ void MisterNetplay::SaveRecording(const netplay::Session& s, const string& game,
+ 	std::strftime(stamp, sizeof(stamp), "%Y-%m-%d %H-%M-%S", &tm);
+ 	string folder = FolderUtilities::CombinePath(FolderUtilities::GetHomeFolder(), "NetplayRecordings");
+ 	FolderUtilities::CreateFolder(folder);
+-	string name = game + " " + stamp + ".npr";
++	string name = game + " " + stamp + (kind == RecSuspect ? " suspect" : kind == RecSaved ? " saved" : "") + ".npr";
+ 	string path = FolderUtilities::CombinePath(folder, name);
+ 
+ 	vector<uint8_t> out;
+@@ -649,7 +676,9 @@ void MisterNetplay::SaveRecording(const netplay::Session& s, const string& game,
+ 	bool ok = f && fwrite(out.data(), 1, out.size(), f) == out.size();
+ 	if(f) fclose(f);
+ 	char text[200];
+-	if(!ok) snprintf(text, sizeof(text), "Netplay: could not save the recording (NetplayRecordings/%s)", name.c_str());
++	if(ok && kind == RecSuspect) return;
++	if(ok && kind == RecSaved) snprintf(text, sizeof(text), "Netplay: recording saved in Mesen's folder: NetplayRecordings/%s", name.c_str());
++	else if(!ok) snprintf(text, sizeof(text), "Netplay: could not save the recording (NetplayRecordings/%s)", name.c_str());
+ 	else if(first != UINT32_MAX) snprintf(text, sizeof(text), "Netplay: DESYNC at frame %u, recording in Mesen's folder: NetplayRecordings/%s", first, name.c_str());
+ 	else snprintf(text, sizeof(text), "Netplay: DESYNC, recording in Mesen's folder: NetplayRecordings/%s", name.c_str());
+ 	Message(text);
+@@ -713,10 +742,16 @@ bool MisterNetplay::SetInput(BaseControlDevice* device)
+ 				_marginAvg = _marginAvg < 0 ? (float)ahead : _marginAvg * 0.9f + ahead * 0.1f;
+ 				_sMargin10 = (int32_t)(_marginAvg * 10 + 0.5f);
+ 				_sStalls = _stalls;
++				// the same for the peer's input alone (INPUT[] also waits for this
++				// side's own, so `ahead` stops at delay - 1 while the peer runs ahead):
++				// INPUT[k] takes the peer's LOCAL[k - delay]
++				int peerAhead = (int)(_remoteNext.load() - 1 + (uint32_t)_sDelay - _frame);
++				_peerAheadAvg = _peerAheadAvg < 0 ? (float)peerAhead : _peerAheadAvg * 0.95f + peerAhead * 0.05f;
+ 			}
++			UpdatePace();
+ 			_reloaded = false;
+ 			Status();
+-			if(_desyncAt && _frame == _desyncAt && _sys == SYS_SNES) {
++			if(_desyncAt && _frame == _desyncAt && _sys == SYS_SNES && !_desyncPad) {
+ 				// test: this side's picture parts from the other's (CGRAM's colour 0, the backdrop)
+ 				ConsoleMemoryInfo cg = _emu->GetMemory(MemoryType::SnesCgRam);
+ 				if(cg.Size >= 2) { ((uint8_t*)cg.Memory)[0] ^= 0x1F; ((uint8_t*)cg.Memory)[1] ^= 0x7C; }
+@@ -737,7 +772,7 @@ bool MisterNetplay::SetInput(BaseControlDevice* device)
+ 				fprintf(_testLog, "%u %02x %02x %08x %llu %llu %llu %llu %d\n", _frame, p1, p2, h, (unsigned long long)t, (unsigned long long)(t - waitStart), (unsigned long long)(tLocked - tEnter), (unsigned long long)(tEnter - _lastExit), (int)_p2Polled);
+ 				_p2Polled = false;
+ 			}
+-			WritePad(device, p1);
++			WritePad(device, _desyncPad && _frame >= _desyncAt && _frame < _desyncAt + 6 ? p1 ^ _desyncPad : p1);
+ 			_lastExit = now_ms();
+ 			return true;
+ 		}
+@@ -858,6 +893,7 @@ void MisterNetplay::RestoreSettings()
+ 	MisterPowerOn::Wram = -1;
+ 	MisterPowerOn::Aram = -1;
+ 	MisterPowerOn::CoreTiming = false;
++	_emu->SetNetplayPace(1.0);
+ 	EmulationConfig emu = es->GetEmulationConfig();
+ 	emu.RunAheadFrames = _savedRunAhead;
+ 	es->SetEmulationConfig(emu);
+@@ -911,6 +947,23 @@ void MisterNetplay::Run()
+ 			std::lock_guard<std::mutex> r(_recLock);
+ 			_recPeer.emplace_back(f, c);
+ 		});
++		// CPU-timing frames that keep differing (SPEC 6, Frame CRC): in sync
++		// the longest run seen is 894 frames and the most in a window of 3600
++		// is 1038; after a desync all of them differ
++		netplay::Session::RiskyLimits lim;
++		lim.suspect = 600; lim.stop = 1800; lim.window = 3600; lim.share_pct = 90; lim.suspect_share_pct = 60;
++		string rl = GetEnv("MNP_RISKY");   // tests: suspect,stop,window,share,suspectshare
++		if(!rl.empty()) {
++			uint32_t* v[5] = { &lim.suspect, &lim.stop, &lim.window, &lim.share_pct, &lim.suspect_share_pct };
++			const char* p = rl.c_str();
++			for(int i = 0; i < 5 && *p; i++) { char* e; *v[i] = (uint32_t)strtoul(p, &e, 10); p = *e == ',' ? e + 1 : e; }
++		}
++		if(!_crcAsMister) {
++			s.set_risky_limits(lim, [this, &s, &game, &li](uint32_t first) {
++				if(_testLog) { fprintf(_testLog, "# suspect from frame %u\n", first); fflush(_testLog); }
++				SaveRecording(s, game, li, RecSuspect, first);
++			});
++		}
+ 	}
+ 	bool crcOn = false;
+ 	_peerMesen = false;
+@@ -925,6 +978,7 @@ void MisterNetplay::Run()
+ 		KeepControllers();
+ 		LinkStep();
+ 		s.step(now);
++		_remoteNext = s.remote_next();
+ 		LinkStep();
+ 
+ 		// the peer's core build (taken over in the handshake): "Mesen" or a MiSTer's
+@@ -971,7 +1025,7 @@ void MisterNetplay::Run()
+ 		_sDelay = s.delay();
+ 		if(_testLog && now - tStats >= 2000 && s.phase() == PH_RUN) {
+ 			tStats = now;
+-			fprintf(_testLog, "# stats server=%d peer=%d direct=%d margin=%.1f stalls=%d delay=%d crc_checked=%u crc_risky_differed=%u\n", (int)_sSrvRtt, (int)_sPeerRtt, (int)_sDirect, _sMargin10 / 10.0, (int)_sStalls, (int)_sDelay, s.crc_checked(), s.crc_risky_differed());
++			fprintf(_testLog, "# stats server=%d peer=%d direct=%d margin=%.1f stalls=%d delay=%d crc_checked=%u crc_risky_differed=%u risky_run_max=%u risky_share_max=%u pace=%.4f frame=%u peer_ahead=%.2f\n", (int)_sSrvRtt, (int)_sPeerRtt, (int)_sDirect, _sMargin10 / 10.0, (int)_sStalls, (int)_sDelay, s.crc_checked(), s.crc_risky_differed(), s.risky_run_max(), s.risky_share_max(), _emu->GetNetplayPace(), (unsigned)_frame, _peerAheadAvg);
+ 			fflush(_testLog);
+ 		}
+ 		if(s.msg_seq() != seenMsg) {
+@@ -984,6 +1038,10 @@ void MisterNetplay::Run()
+ 			}
+ 			Message(m);
+ 		}
++		if(_recRequested.exchange(false)) {
++			if(_sys == SYS_SNES && s.phase() == PH_RUN) SaveRecording(s, game, li, RecSaved);
++			else Message(_sys == SYS_SNES ? "Netplay: nothing to record before the game runs" : "Netplay: recordings are made in SNES sessions");
++		}
+ 		if(s.phase() == PH_DONE && !left) {
+ 			left = true;
+ 			udp.Leave();
+@@ -999,5 +1057,31 @@ void MisterNetplay::Run()
+ 		_reloaded = false;
+ 	}
+ 	if(crcOn) MisterSnesCrc::Disable();
++	_emu->SetNetplayPace(1.0);
+ 	_running = false;
+ }
++
++// The MiSTer stalls (a visible jump: its whole core waits, video included)
++// whenever Mesen's input for a frame is late, and Mesen's picture jumps when
++// Mesen waits for the MiSTer's; Mesen's clock and the MiSTer's never quite
++// agree, so one of them keeps running out. So Mesen follows the MiSTer: a
++// fraction of a percent faster while the MiSTer's input piles up here (Mesen
++// runs behind), as much slower while it runs short (Mesen runs ahead).
++// How far behind: with both at the same frame the peer's input reaches about
++// delay - 0.5 frames beyond this frame (each side posts frame f + delay as it
++// starts frame f), less the frames it spends on the way. Aim: the same frame,
++// so both sides keep the same margin (delay - 0.5 - the way).
++void MisterNetplay::UpdatePace()
++{
++	if(_testSpeed > 0) { _emu->SetNetplayPace(_testSpeed); return; }
++	if(!_pacing || _peerAheadAvg < 0) return;
++	double fps = _emu->GetFps();
++	if(fps <= 0) return;
++	int32_t peerRtt = _sPeerRtt, srvRtt = _sSrvRtt;
++	// one way: half the direct RTT, or about one server RTT through the server
++	double way = peerRtt >= 0 ? peerRtt / 2.0 : srvRtt >= 0 ? srvRtt : 0;
++	double behind = _peerAheadAvg - (_sDelay - 0.5) + way * fps / 1000.0;
++	constexpr double gain = 0.002, most = 0.005;   // 0.2 % per frame off, at most 0.5 %
++	double pace = 1.0 + std::clamp(gain * behind, -most, most);
++	_emu->SetNetplayPace(std::round(pace * 10000) / 10000);   // steps of 0.01 %
++}
+diff --git a/Core/Netplay/Mister/MisterNetplay.h b/Core/Netplay/Mister/MisterNetplay.h
+index 1157f83d..6fa689ab 100644
+--- a/Core/Netplay/Mister/MisterNetplay.h
++++ b/Core/Netplay/Mister/MisterNetplay.h
+@@ -52,6 +52,7 @@ public:
+ 	bool Start(const MisterNetplayConfig& cfg);   // needs an NES or SNES game loaded
+ 	void Stop();
+ 	bool IsActive() { return _running; }
++	void RequestRecording() { _recRequested = true; }   // the netplay thread saves it (SNES)
+ 	string GetStatus();
+ 	string GetRomMd5();                           // md5 (hex) of the loaded NES or SNES game, "" when none
+ 	string GetCore();                             // "NES" or "SNES" for the loaded game, "" when neither
+@@ -89,7 +90,10 @@ private:
+ 	void FrameCrc(uint32_t frame, uint32_t crc, uint32_t reasons, const vector<vector<uint32_t>>& moves);
+ 	netplay::Session::CrcKind CrcKind(uint32_t frame);
+ 	bool CrcMatches(uint32_t frame, uint32_t peer);
+-	void SaveRecording(const netplay::Session& s, const string& game, const netplay::LocalInfo& li);
++	// RecDesync: after a desync (with its message); RecSuspect: CRCs that start
++	// to look like one (quietly, the session plays on); RecSaved: asked for
++	enum RecKind { RecDesync, RecSuspect, RecSaved };
++	void SaveRecording(const netplay::Session& s, const string& game, const netplay::LocalInfo& li, RecKind kind = RecDesync, uint32_t first = UINT32_MAX);
+ 
+ 	Emulator* _emu;
+ 	MisterNetplayConfig _cfg;
+@@ -127,6 +131,7 @@ private:
+ 	FILE* _wramLog = nullptr;  // MNP_WRAMLOG=<file>: the solo test's whole WRAM at every tick (128 KB each)
+ 	uint32_t _dumpAt = 0;      // MNP_DUMPAT=<frame>:<file>: the RAM (SNES WRAM, NES internal RAM) at that tick of a session
+ 	uint32_t _desyncAt = 0;    // MNP_TESTDESYNC=<frame> (tests): an SNES session's backdrop colour changed here at that tick
++	uint16_t _desyncPad = 0;   // MNP_TESTDESYNC=<frame>:<pad> (tests): instead, player 1's input XOR pad (hex) here for 6 frames from that tick
+ 	std::atomic<bool> _peerMesen { false };   // the peer is a Mesen: the same CRC to the edge, no force blank moves
+ 	string _dumpPath;
+ 
+@@ -140,6 +145,15 @@ private:
+ 	vector<std::pair<uint32_t, vector<vector<uint32_t>>>> _recMoves = vector<std::pair<uint32_t, vector<vector<uint32_t>>>>(MovesKept);
+ 	vector<std::pair<uint32_t, uint32_t>> _recPeer;
+ 	bool _crcSend = false, _crcCompare = false, _crcAsMister = false;
++	// pacing (UpdatePace): on, or off (MNP_PACE=off, tests); MNP_SPEED=<factor>
++	// (tests): a fixed speed instead, as a MiSTer whose clock runs fast
++	bool _pacing = true;
++	std::atomic<uint32_t> _remoteNext { 0 };   // the session's first peer frame not here yet (netplay thread)
++	float _peerAheadAvg = -1;   // frames of the peer's input beyond this frame (averaged), whatever this side's own
++	bool _testCrc = false;   // MNP_TESTCRC=1 (tests): every frame's CRC in the test log
++	std::atomic<bool> _recRequested { false };
++	double _testSpeed = 0;
++	void UpdatePace();
+ 	FILE* _crcLog = nullptr;   // the solo test's CRCs (MNP_CRCLOG=<file>): "crc <frame> <crc> <reasons>"
+ 
+ 	std::mutex _msgLock;
+@@ -147,6 +161,7 @@ private:
+ 
+ 	// test hooks (MNP_TESTPAD, MNP_TESTLOG)
+ 	uint32_t _testPadSeed = 0;
++	vector<std::tuple<uint32_t, uint16_t, uint16_t>> _testPads;   // MNP_TESTPADFILE (tests): "frame p1 p2" lines, this side's column
+ 	FILE* _testLog = nullptr;
+ 	bool _quiet = false;
+ 	bool _p2Polled = false;
+diff --git a/Core/Netplay/Mister/MnpSession.cpp b/Core/Netplay/Mister/MnpSession.cpp
+index 2c70417f..e846dae6 100644
+--- a/Core/Netplay/Mister/MnpSession.cpp
++++ b/Core/Netplay/Mister/MnpSession.cpp
+@@ -451,7 +451,8 @@ void Session::start_run(uint64_t now)
+ void Session::resolve_match(uint32_t f, uint32_t mine, uint32_t peer, bool risky, uint64_t now)
+ {
+ 	bool ok = crc_match_ && crc_match_(f, peer);
+-	if (!ok && risky) { crc_risky_differed_++; return; }
++	if (!ok && risky) { crc_risky_differed_++; note_compared(f, true, now); return; }
++	if (ok && note_compared(f, false, now)) return;
+ 	if (crc_send_)
+ 	{
+ 		Packet p {};
+@@ -482,9 +483,55 @@ void Session::put_crc(Slot32 *ring, uint32_t f, uint32_t v, uint64_t now)
+ 	{
+ 		if (o.v != v) { desync_frame_ = f; fail(now, 1, "Netplay: DESYNC at frame %u", f); return; }
+ 		crc_checked_++;
++		note_compared(f, false, now);
+ 	}
+ }
+ 
++// Mesen: every compared frame in turn (RiskyLimits); true when it ended the session
++bool Session::note_compared(uint32_t f, bool differs, uint64_t now)
++{
++	if (differs) { if (!risky_run_++) risky_run_first_ = f; }
++	else risky_run_ = 0;
++	if (risky_run_ > risky_run_max_) risky_run_max_ = risky_run_;
++
++	uint32_t first = risky_run_first_;
++	bool window_full = false;
++	if (risky_.window)
++	{
++		Slot32 &s = risky_ring_[risky_ring_pos_];
++		if (s.ok && s.v) risky_ring_bad_--;
++		s = Slot32{f, differs ? 1u : 0u, true};
++		if (differs) risky_ring_bad_++;
++		risky_ring_pos_ = (risky_ring_pos_ + 1) % risky_.window;
++		if (risky_ring_n_ < risky_.window) risky_ring_n_++;
++		window_full = risky_ring_n_ == risky_.window;
++		if (window_full && risky_ring_bad_ > risky_share_max_) risky_share_max_ = risky_ring_bad_;
++	}
++	auto window_first = [&]() {   // the window's oldest differing frame
++		for (uint32_t i = 0; i < risky_.window; i++)
++		{
++			const Slot32 &s = risky_ring_[(risky_ring_pos_ + i) % risky_.window];
++			if (s.ok && s.v) return s.f;
++		}
++		return f;
++	};
++	bool share_stop = window_full && risky_.share_pct && risky_ring_bad_ * 100 >= risky_.share_pct * risky_.window;
++	bool share_suspect = window_full && risky_.suspect_share_pct && risky_ring_bad_ * 100 >= risky_.suspect_share_pct * risky_.window;
++
++	if (differs && ((risky_.stop && risky_run_ >= risky_.stop) || share_stop))
++	{
++		desync_frame_ = (risky_.stop && risky_run_ >= risky_.stop) ? first : window_first();
++		fail(now, 1, "Netplay: DESYNC at frame %u", desync_frame_);
++		return true;
++	}
++	if (differs && !suspect_done_ && ((risky_.suspect && risky_run_ >= risky_.suspect) || share_suspect))
++	{
++		suspect_done_ = true;
++		if (suspect_hook_) suspect_hook_((risky_.suspect && risky_run_ >= risky_.suspect) ? first : window_first());
++	}
++	return false;
++}
++
+ void Session::run(uint64_t now)
+ {
+ 	Status st = decode_status(mb_.rd(MB_STATUS));
+diff --git a/Core/Netplay/Mister/MnpSession.h b/Core/Netplay/Mister/MnpSession.h
+index 605323d4..7f98f54a 100644
+--- a/Core/Netplay/Mister/MnpSession.h
++++ b/Core/Netplay/Mister/MnpSession.h
+@@ -146,6 +146,25 @@ public:
+ 		crc_send_ = send; crc_compare_ = compare; crc_kind_ = std::move(kind); crc_match_ = std::move(match);
+ 	}
+ 	uint32_t crc_risky_differed() const { return crc_risky_differed_; }   // CRC_RISKY frames that differed
++	// Mesen: one CRC_RISKY frame that differs ends nothing, but after a real
++	// desync every frame differs. stop: that many compared frames in a row
++	// differ (CRC_RISKY ones: any frame that agrees ends the run), or
++	// share_pct percent of the last `window` compared frames differ: the
++	// session ends with "DESYNC at frame N", N the first differing frame of
++	// that run or window. suspect: at a run that long, or at
++	// suspect_share_pct percent of a full window, the hook gets that first
++	// frame, once per session (Mesen writes a recording and plays on).
++	// 0 turns a limit off.
++	struct RiskyLimits { uint32_t suspect = 0, stop = 0, window = 0, share_pct = 0, suspect_share_pct = 0; };
++	void set_risky_limits(const RiskyLimits &l, std::function<void(uint32_t)> suspect_hook)
++	{
++		risky_ = l; suspect_hook_ = std::move(suspect_hook);
++		risky_ring_.assign(l.window, Slot32{0, 0, false});
++	}
++	// Mesen: the first frame of the peer's input not here yet (pacing)
++	uint32_t remote_next() const { return remote_next_; }
++	uint32_t risky_run_max() const { return risky_run_max_; }        // the longest run of differing frames
++	uint32_t risky_share_max() const { return risky_share_max_; }    // the most differing frames in a full window
+ 	// Mesen: every CRC the peer sends (its frame and value), for a recording
+ 	void set_peer_crc_hook(std::function<void(uint32_t, uint32_t)> hook) { peer_crc_hook_ = std::move(hook); }
+ 	// Mesen: the frame of the CRC difference that ended the session (UINT32_MAX:
+@@ -206,6 +225,13 @@ private:
+ 	std::vector<uint8_t> match_risky_;
+ 	uint32_t   crc_risky_differed_ = 0;
+ 	void resolve_match(uint32_t f, uint32_t mine, uint32_t peer, bool risky, uint64_t now);
++	RiskyLimits risky_;
++	std::function<void(uint32_t)> suspect_hook_;
++	bool       suspect_done_ = false;
++	uint32_t   risky_run_ = 0, risky_run_first_ = 0, risky_run_max_ = 0;
++	std::vector<Slot32> risky_ring_;   // the last `window` compared frames: f, v = 1 if it differed
++	uint32_t   risky_ring_pos_ = 0, risky_ring_n_ = 0, risky_ring_bad_ = 0, risky_share_max_ = 0;
++	bool       note_compared(uint32_t f, bool differs, uint64_t now);
+ 	std::function<void(uint32_t, uint32_t)> peer_crc_hook_;
+ 	uint32_t   desync_frame_ = UINT32_MAX;
+ 	bool       peer_desync_ = false;
+diff --git a/Core/Shared/Audio/SoundResampler.cpp b/Core/Shared/Audio/SoundResampler.cpp
+index c7d80c35..5eb2c67d 100644
+--- a/Core/Shared/Audio/SoundResampler.cpp
++++ b/Core/Shared/Audio/SoundResampler.cpp
+@@ -85,6 +85,9 @@ void SoundResampler::UpdateTargetSampleRate(uint32_t sourceRate, uint32_t sample
+ 		inputRate = sourceRate * (roundedFps / baseFps);
+ 	}
+ 
++	//Netplay pacing: the emulation runs a fraction of a percent off its speed
++	inputRate *= _emu->GetNetplayPace();
++
+ 	double targetRate = sampleRate * GetTargetRateAdjustment();
+ 	if(targetRate != _previousTargetRate || inputRate != _prevInputRate) {
+ 		_previousTargetRate = targetRate;
+diff --git a/Core/Shared/Emulator.cpp b/Core/Shared/Emulator.cpp
+index 8c5b04ce..223293ca 100644
+--- a/Core/Shared/Emulator.cpp
++++ b/Core/Shared/Emulator.cpp
+@@ -259,9 +259,14 @@ void Emulator::ProcessEndOfFrame()
+ 		}
+ 
+ 		double newFrameDelay = GetFrameDelay();
++		double pace = _netplayPace;
+ 		if(newFrameDelay != _frameDelay) {
+ 			_frameDelay = newFrameDelay;
+-			_frameLimiter->SetDelay(_frameDelay);
++			_appliedPace = pace;
++			_frameLimiter->SetDelay(_frameDelay / pace);
++		} else if(pace != _appliedPace) {
++			_appliedPace = pace;
++			_frameLimiter->AdjustDelay(_frameDelay / pace);
+ 		}
+ 
+ 		_console->GetControlManager()->ProcessEndOfFrame();
+diff --git a/Core/Shared/Emulator.h b/Core/Shared/Emulator.h
+index ef8e9949..cee16d86 100644
+--- a/Core/Shared/Emulator.h
++++ b/Core/Shared/Emulator.h
+@@ -119,6 +119,8 @@ private:
+ 	unique_ptr<FrameLimiter> _frameLimiter;
+ 	Timer _lastFrameTimer;
+ 	double _frameDelay = 0;
++	atomic<double> _netplayPace { 1.0 };   // MisterNetplay: this side's speed against the peer's (1 = the console's own)
++	double _appliedPace = 1.0;
+ 
+ 	uint32_t _autoSaveStateFrameCounter = 0;
+ 	int32_t _stopCode = 0;
+@@ -261,6 +263,11 @@ public:
+ 	void UnregisterInputProvider(IInputProvider* provider);
+ 
+ 	double GetFps();
++	// A netplay session paces the emulation to the other machine: speed factor
++	// (a fraction of a percent off 1.0), applied to the frame limiter without
++	// resetting it, and to the audio's input rate (no pitch jumps)
++	void SetNetplayPace(double pace) { _netplayPace = pace; }
++	double GetNetplayPace() { return _netplayPace; }
+ 
+ 	template<CpuType type> __forceinline void ProcessInstruction()
+ 	{
+diff --git a/Core/Shared/FrameLimiter.h b/Core/Shared/FrameLimiter.h
+index d89a07b0..e55f535a 100644
+--- a/Core/Shared/FrameLimiter.h
++++ b/Core/Shared/FrameLimiter.h
+@@ -23,6 +23,12 @@ public:
+ 		_resetRunTimers = true;
+ 	}
+ 
++	//A small change of speed (netplay pacing): the running target time is kept
++	void AdjustDelay(double delay)
++	{
++		_delay = delay;
++	}
++
+ 	void ProcessFrame()
+ 	{
+ 		if(_resetRunTimers || (_clockTimer.GetElapsedMS() - _targetTime) > 100) {
+diff --git a/InteropDLL/MisterNetplayApiWrapper.cpp b/InteropDLL/MisterNetplayApiWrapper.cpp
+index 771d42c0..838cef26 100644
+--- a/InteropDLL/MisterNetplayApiWrapper.cpp
++++ b/InteropDLL/MisterNetplayApiWrapper.cpp
+@@ -33,6 +33,12 @@ extern "C"
+ 		if(shared_ptr<MisterNetplay> np = MisterNetplay::Get()) np->Stop();
+ 	}
+ 
++	// SNES: the session so far as a recording (NetplayRecordings/, as after a desync)
++	DllExport void __stdcall MisterNetplaySaveRecording()
++	{
++		if(shared_ptr<MisterNetplay> np = MisterNetplay::Get()) np->RequestRecording();
++	}
++
+ 	DllExport bool __stdcall MisterNetplayIsActive()
+ 	{
+ 		shared_ptr<MisterNetplay> np = MisterNetplay::Get();
+diff --git a/UI/Debugger/Utilities/ContextMenuAction.cs b/UI/Debugger/Utilities/ContextMenuAction.cs
+index 4a735caf..8d9895ca 100644
+--- a/UI/Debugger/Utilities/ContextMenuAction.cs
++++ b/UI/Debugger/Utilities/ContextMenuAction.cs
+@@ -892,5 +892,6 @@ namespace Mesen.Debugger.Utilities
+ 		// MiSTer netplay: last, so Mesen's own values keep their numbers
+ 		MisterNetplay,
+ 		MisterNetplayStop,
++		MisterNetplaySaveRecording,
+ 	}
+ }
+diff --git a/UI/Interop/MisterNetplayApi.cs b/UI/Interop/MisterNetplayApi.cs
+index 1b86913c..8023336b 100644
+--- a/UI/Interop/MisterNetplayApi.cs
++++ b/UI/Interop/MisterNetplayApi.cs
+@@ -21,6 +21,7 @@ namespace Mesen.Interop
+ 			byte delay
+ 		);
+ 		[DllImport(DllPath)] public static extern void MisterNetplayStop();
++		[DllImport(DllPath)] public static extern void MisterNetplaySaveRecording();
+ 		[DllImport(DllPath)] public static extern void MisterBsxSetServer(
+ 			[MarshalAs(UnmanagedType.LPUTF8Str)] string server,
+ 			[MarshalAs(UnmanagedType.LPUTF8Str)] string key,
+diff --git a/UI/Localization/resources.en.xml b/UI/Localization/resources.en.xml
+index afe7a07c..dd170186 100644
+--- a/UI/Localization/resources.en.xml
++++ b/UI/Localization/resources.en.xml
+@@ -3584,6 +3584,7 @@ E
+ 			<Value ID="SelectController">Select Controller</Value>
+ 			<Value ID="MisterNetplay">MiSTer netplay...</Value>
+ 			<Value ID="MisterNetplayStop">Stop MiSTer netplay</Value>
++			<Value ID="MisterNetplaySaveRecording">Save MiSTer netplay recording</Value>
+ 			<Value ID="Movies">Movies</Value>
+ 			<Value ID="Play">Play...</Value>
+ 			<Value ID="Record">Record...</Value>
+diff --git a/UI/Utilities/TestRunner.cs b/UI/Utilities/TestRunner.cs
+index 49dad82a..cb397ed0 100644
+--- a/UI/Utilities/TestRunner.cs
++++ b/UI/Utilities/TestRunner.cs
+@@ -56,7 +56,10 @@ namespace Mesen.Utilities
+ 				} catch { }
+ 			}
+ 
+-			ConfigApi.SetEmulationFlag(EmulationFlags.MaximumSpeed, true);
++			//MiSTer netplay tests: MNP_REALTIME=1 runs at the console's own speed (the frame limiter on)
++			if(string.IsNullOrEmpty(Environment.GetEnvironmentVariable("MNP_REALTIME"))) {
++				ConfigApi.SetEmulationFlag(EmulationFlags.MaximumSpeed, true);
++			}
+ 			EmuApi.Resume();
+ 
+ 			int result = -1;
+diff --git a/UI/ViewModels/MainMenuViewModel.cs b/UI/ViewModels/MainMenuViewModel.cs
+index 48538efe..70bddbb4 100644
+--- a/UI/ViewModels/MainMenuViewModel.cs
++++ b/UI/ViewModels/MainMenuViewModel.cs
+@@ -921,6 +921,12 @@ namespace Mesen.ViewModels
+ 						ActionType = ActionType.MisterNetplayStop,
+ 						IsEnabled = () => MisterNetplayApi.MisterNetplayIsActive(),
+ 						OnClick = () => MisterNetplayApi.MisterNetplayStop()
++					},
++
++					new MainMenuAction() {
++						ActionType = ActionType.MisterNetplaySaveRecording,
++						IsEnabled = () => MisterNetplayApi.MisterNetplayIsActive(),
++						OnClick = () => MisterNetplayApi.MisterNetplaySaveRecording()
+ 					}
+ 				}
+ 			};
+-- 
+2.43.0
+

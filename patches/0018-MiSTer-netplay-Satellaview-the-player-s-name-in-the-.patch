@@ -1,0 +1,271 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Sat, 28 Nov 2026 12:11:52 +0000
+Subject: [PATCH] MiSTer netplay: Satellaview, the player's name in the BS-X
+ BIOS's own record before it runs (as the MiSTer's Main: the BIOS never asks
+ for one)
+---
+ Core/Core.vcxproj                  |   2 +
+ Core/Netplay/Mister/MisterBsx.cpp  |  17 +++-
+ Core/Netplay/Mister/MnpBsxSave.cpp | 150 +++++++++++++++++++++++++++++
+ Core/Netplay/Mister/MnpBsxSave.h   |  33 +++++++
+ 4 files changed, 201 insertions(+), 1 deletion(-)
+ create mode 100644 Core/Netplay/Mister/MnpBsxSave.cpp
+ create mode 100644 Core/Netplay/Mister/MnpBsxSave.h
+
+diff --git a/Core/Core.vcxproj b/Core/Core.vcxproj
+index a47dd192..e6c3db11 100644
+--- a/Core/Core.vcxproj
++++ b/Core/Core.vcxproj
+@@ -637,6 +637,7 @@
+     <ClInclude Include="Netplay\Mister\MisterPowerOn.h" />
+     <ClInclude Include="Netplay\Mister\MisterBsx.h" />
+     <ClInclude Include="Netplay\Mister\MnpBsxNet.h" />
++    <ClInclude Include="Netplay\Mister\MnpBsxSave.h" />
+     <ClInclude Include="Netplay\Mister\MnpMd5.h" />
+     <ClInclude Include="Netplay\Mister\MnpProto.h" />
+     <ClInclude Include="Netplay\Mister\MnpSession.h" />
+@@ -1039,6 +1040,7 @@
+     <ClCompile Include="Netplay\Mister\MisterNetplay.cpp" />
+     <ClCompile Include="Netplay\Mister\MisterBsx.cpp" />
+     <ClCompile Include="Netplay\Mister\MnpBsxNet.cpp" />
++    <ClCompile Include="Netplay\Mister\MnpBsxSave.cpp" />
+     <ClCompile Include="Netplay\Mister\MnpMd5.cpp" />
+     <ClCompile Include="Netplay\Mister\MnpProto.cpp" />
+     <ClCompile Include="Netplay\Mister\MnpSession.cpp" />
+diff --git a/Core/Netplay/Mister/MisterBsx.cpp b/Core/Netplay/Mister/MisterBsx.cpp
+index f7eb0cb4..eb39fc75 100644
+--- a/Core/Netplay/Mister/MisterBsx.cpp
++++ b/Core/Netplay/Mister/MisterBsx.cpp
+@@ -1,6 +1,7 @@
+ #include "pch.h"
+ #include "Netplay/Mister/MisterBsx.h"
+ #include "Netplay/Mister/MnpBsxNet.h"
++#include "Netplay/Mister/MnpBsxSave.h"
+ #include "Shared/Emulator.h"
+ #include "Shared/MessageManager.h"
+ #include "SNES/SnesConsole.h"
+@@ -31,10 +32,24 @@ void MisterBsx::SetServer(const std::string& server, const std::string& key, con
+ void MisterBsx::GameLoaded(Emulator* emu)
+ {
+ 	bool bsx = false;
++	BaseCartridge* cart = nullptr;
+ 	if(SnesConsole* c = dynamic_cast<SnesConsole*>(emu->GetConsole().get())) {
+-		BaseCartridge* cart = c->GetCartridge();
++		cart = c->GetCartridge();
+ 		bsx = cart && (cart->GetBsx() || cart->GetBsxMemoryPack());
+ 	}
++	std::string name;
++	bool fromServer;
++	{
++		std::lock_guard<std::mutex> g(_bsxLock);
++		name = _bsxName;
++		fromServer = !_bsxServer.empty();
++	}
++	if(bsx && fromServer && !name.empty()) {
++		// the player's name in the BIOS's own record before the BIOS runs (as
++		// on the MiSTer: it never asks for one, the town knows the player)
++		std::string did = MnpBsxSave::Prepare(cart->DebugGetSaveRam(), cart->DebugGetSaveRamSize(), cart->DebugGetPrgRom(), cart->DebugGetPrgRomSize(), name.c_str());
++		if(did == "new" || did == "name") MessageManager::DisplayMessage("Satellaview", "The BIOS has the name " + name);
++	}
+ 	std::shared_ptr<MnpBsxNet> old;
+ 	bool started = false;
+ 	{
+diff --git a/Core/Netplay/Mister/MnpBsxSave.cpp b/Core/Netplay/Mister/MnpBsxSave.cpp
+new file mode 100644
+index 00000000..d430f67f
+--- /dev/null
++++ b/Core/Netplay/Mister/MnpBsxSave.cpp
+@@ -0,0 +1,150 @@
++#include "pch.h"
++#include "Netplay/Mister/MnpBsxSave.h"
++#include <stdlib.h>
++#include <string.h>
++
++uint16_t MnpBsxSave::Sum(const uint8_t* rec)
++{
++	// the BIOS ($80:C9AA) sums with FF FF 00 00 at 2..5; a sealed record's
++	// complement and checksum there add up to the same
++	static const uint8_t at[4] = { 0xFF, 0xFF, 0x00, 0x00 };
++	uint16_t s = 0;
++	for(size_t i = 0; i < RecSize; i++) {
++		s = (uint16_t)(s + ((i >= 2 && i <= 5) ? at[i - 2] : rec[i]));
++	}
++	return s;
++}
++
++bool MnpBsxSave::Valid(const uint8_t* rec)
++{
++	if(rec[0] != 'S' || rec[1] != 'G') return false;
++	uint16_t s = Sum(rec);
++	uint16_t sum = (uint16_t)(rec[4] | rec[5] << 8), inv = (uint16_t)(rec[2] | rec[3] << 8);
++	return sum == s && inv == (uint16_t)~s;
++}
++
++// Seal: the checksum and its complement, and the copy at 3000h ($80:C9AA, $80:CA1B)
++static void BsxSeal(uint8_t* sram)
++{
++	uint16_t s = MnpBsxSave::Sum(sram);
++	sram[2] = (uint8_t)~s;
++	sram[3] = (uint8_t)(~s >> 8);
++	sram[4] = (uint8_t)s;
++	sram[5] = (uint8_t)(s >> 8);
++	memcpy(sram + MnpBsxSave::RecSize, sram, MnpBsxSave::RecSize);
++}
++
++size_t MnpBsxSave::NameCode(const char* name, uint8_t out[NameField])
++{
++	// the BIOS's name entry ($94:BAE1): full-width Shift-JIS; no underscore
++	// there, so _ becomes the minus sign
++	memset(out, 0, NameField);
++	size_t n = 0, chars = 0;
++	for(const char* p = name; *p && chars < NameMax; p++) {
++		char c = *p;
++		uint8_t hi = 0x82, lo;
++		if(c >= 'A' && c <= 'Z') lo = (uint8_t)(0x60 + (c - 'A'));
++		else if(c >= 'a' && c <= 'z') lo = (uint8_t)(0x81 + (c - 'a'));
++		else if(c >= '0' && c <= '9') lo = (uint8_t)(0x4F + (c - '0'));
++		else if(c == ' ') { hi = 0x81; lo = 0x40; }
++		else if(c == '.') { hi = 0x81; lo = 0x44; }
++		else if(c == '-' || c == '_') { hi = 0x81; lo = 0x7C; }
++		else continue;
++		out[n++] = hi;
++		out[n++] = lo;
++		chars++;
++	}
++	return n;
++}
++
++bool MnpBsxSave::PutName(uint8_t* sram, size_t size, const char* name)
++{
++	if(size < 2 * RecSize || !Valid(sram)) return false;
++	NameCode(name, sram + NameAt);
++	BsxSeal(sram);
++	return true;
++}
++
++// The BIOS's code that makes a new record (the BIOS is LoROM: $bb:aaaa is at
++// (bb & 7F) * 8000h + (aaaa & 7FFFh)); "??" are the values read there.
++struct BsxCode { uint8_t bank; uint16_t addr; const char* bytes; };
++static const BsxCode BsxNewRecord[] = {
++	// $80:C957, a blank SRAM: zeros, the defaults, six words, "SG", two tables, sealed
++	{ 0x80, 0xC957, "22 8F C9 80 22 FF BC 94 AD 8E C9 8F 74 59 10 8F 78 59 10 8F 7C 59 10 8F 80 59 10 "
++	                "8F 84 59 10 8F 88 59 10 A9 53 47 8F 00 50 10 22 D7 C5 81 22 BC C5 80 22 AA C9 80" },
++	// $80:C98F: 0..2FFFh zero
++	{ 0x80, 0xC98F, "08 C2 30 A9 00 00 A2 FE 0F 9F 00 50 10 9F 00 50 11 9F 00 50 12 CA CA 10 F0 28 6B" },
++	// $94:BCFF: 6..973h zero, the money at 1Eh, a pointer at 96Ah and one at 96Dh, sealed
++	{ 0x94, 0xBCFF, "08 8B F4 00 10 AB AB E2 20 C2 10 A2 6D 09 A9 00 9D 06 50 CA 10 FA "
++	                "A2 ?? ?? 8E 1E 50 A2 ?? ?? 8E 6A 59 A9 ?? 8D 6C 59 A2 ?? ?? 8E 6D 59 A9 ?? 8D 6F 59 "
++	                "AB 22 AA C9 80 28 6B" },
++	// $81:C5D7: 202h bytes from $81:C5E9 to 0CA0h
++	{ 0x81, 0xC5D7, "DA A2 00 02 BF E9 C5 81 9F A0 5C 10 CA CA 10 F4 FA 6B" },
++	// $80:C5BC: 314h bytes from $80:C5D0 to 098Ch
++	{ 0x80, 0xC5BC, "08 C2 30 A2 12 03 BF D0 C5 80 9F 8C 59 10 CA CA 10 F4 28 6B" },
++};
++
++static size_t BsxLorom(uint8_t bank, uint16_t addr) { return ((size_t)(bank & 0x7F) << 15) | (addr & 0x7FFF); }
++
++static bool BsxMatches(const uint8_t* rom, size_t size, const BsxCode& c, std::vector<uint8_t>* got)
++{
++	size_t at = BsxLorom(c.bank, c.addr);
++	for(const char* p = c.bytes; *p;) {
++		while(*p == ' ') p++;
++		if(!*p) break;
++		if(at >= size) return false;
++		if(p[0] == '?') {
++			got->push_back(rom[at]);
++		} else {
++			char hex[3] = { p[0], p[1], 0 };
++			if(rom[at] != (uint8_t)strtoul(hex, nullptr, 16)) return false;
++		}
++		at++;
++		p += 2;
++	}
++	return true;
++}
++
++bool MnpBsxSave::NewRecord(uint8_t* sram, const uint8_t* bios, size_t biosSize, const char* name)
++{
++	if((biosSize & 0x3FF) == 0x200) { bios += 0x200; biosSize -= 0x200; }   // (a copier's 512 bytes first)
++	std::vector<uint8_t> v;
++	for(const BsxCode& c : BsxNewRecord) {
++		if(!BsxMatches(bios, biosSize, c, &v)) return false;
++	}
++	const size_t words = BsxLorom(0x80, 0xC98E), tab1 = BsxLorom(0x81, 0xC5E9), tab2 = BsxLorom(0x80, 0xC5D0);
++	if(v.size() != 8 || biosSize < words + 2 || biosSize < tab1 + 0x202 || biosSize < tab2 + 0x314) return false;
++
++	memset(sram, 0, SramSize);
++	sram[0x1E] = v[0];                     // the money (5000)
++	sram[0x1F] = v[1];
++	sram[0x96A] = v[2];                    // two long pointers
++	sram[0x96B] = v[3];
++	sram[0x96C] = v[4];
++	sram[0x96D] = v[5];
++	sram[0x96E] = v[6];
++	sram[0x96F] = v[7];
++	for(size_t a = 0x974; a <= 0x988; a += 4) {   // LDA $C98E: the BIOS's own two bytes there
++		memcpy(sram + a, bios + words, 2);
++	}
++	sram[0] = 'S';
++	sram[1] = 'G';
++	memcpy(sram + 0xCA0, bios + tab1, 0x202);
++	memcpy(sram + 0x98C, bios + tab2, 0x314);
++	NameCode(name, sram + NameAt);         // the name entry ($94:BA82)
++	BsxSeal(sram);
++	return true;
++}
++
++std::string MnpBsxSave::Prepare(uint8_t* sram, size_t size, const uint8_t* bios, size_t biosSize, const char* name)
++{
++	if(!sram || size != SramSize || !name || !*name) return "";
++	uint8_t code[NameField];
++	NameCode(name, code);
++	bool blank = true;
++	for(size_t i = 1; i < size && blank; i++) blank = sram[i] == sram[0];
++	if(blank && (sram[0] == 0x00 || sram[0] == 0xFF)) return NewRecord(sram, bios, biosSize, name) ? "new" : "";
++	if(!Valid(sram)) return "";   // (the BIOS mends a damaged record from its copy)
++	if(memcmp(sram + NameAt, code, NameField) == 0) return "same";
++	return PutName(sram, size, name) ? "name" : "";
++}
+diff --git a/Core/Netplay/Mister/MnpBsxSave.h b/Core/Netplay/Mister/MnpBsxSave.h
+new file mode 100644
+index 00000000..7dcbd1c2
+--- /dev/null
++++ b/Core/Netplay/Mister/MnpBsxSave.h
+@@ -0,0 +1,33 @@
++// MnpBsxSave.h — the player's name in the BS-X BIOS's own record, as the
++// MiSTer's Main puts it there (Main_MiSTer support/snes/bsx_save.cpp, the
++// MiSTer project's SPEC 16.7), so the BIOS has the name and never asks for
++// one: in a valid record the name (the checksum and the copy anew); a blank
++// SRAM (all $00 or $FF) gets the record the BIOS makes for a new player,
++// built from the BIOS's own code and tables, with the name.
++//
++// The BIOS's SRAM is 32 KB ($10-17:5000-5FFF): "SG" at 0, the checksum's
++// complement at 2, the checksum at 4 (the 16-bit sum of bytes 0..2FFFh, bytes
++// 2..5 counted as FF FF 00 00), the name at 6 (full-width Shift-JIS, at most
++// 10 characters, then a 0; the field ends at 1Bh), a copy of 0..2FFFh at 3000h.
++#pragma once
++#include <cstddef>
++#include <cstdint>
++#include <string>
++#include <vector>
++
++namespace MnpBsxSave
++{
++	constexpr size_t SramSize = 0x8000, RecSize = 0x3000, NameAt = 6, NameField = 22, NameMax = 10;
++
++	uint16_t Sum(const uint8_t* rec);
++	bool Valid(const uint8_t* rec);
++	// an ASCII name (letters, digits, space, -_.) as the BIOS keeps it
++	size_t NameCode(const char* name, uint8_t out[NameField]);
++	bool PutName(uint8_t* sram, size_t size, const char* name);
++	bool NewRecord(uint8_t* sram, const uint8_t* bios, size_t biosSize, const char* name);
++
++	// the name into the BIOS's SRAM (in memory): "name" (a valid record),
++	// "new" (a blank SRAM), "same", or "" (nothing: another size, a damaged
++	// record, a BIOS whose code is not the one known)
++	std::string Prepare(uint8_t* sram, size_t size, const uint8_t* bios, size_t biosSize, const char* name);
++}
+-- 
+2.43.0
+

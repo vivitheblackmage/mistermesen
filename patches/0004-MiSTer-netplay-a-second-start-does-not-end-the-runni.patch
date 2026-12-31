@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Sun, 01 Nov 2026 20:59:07 +0000
+Subject: [PATCH 04/13] MiSTer netplay: a second start does not end the running
+ session
+
+Clicking Join twice (or double-clicking a room and clicking Join) started a new
+session, which stopped the first one: the host saw the player leave after two
+seconds and the second session asked for a room that was gone. The window
+ignores Join/Host while netplay runs, and Start refuses while a session is on.
+---
+ Core/Netplay/Mister/MisterNetplay.cpp   | 6 ++++++
+ UI/Windows/MisterNetplayWindow.axaml.cs | 2 ++
+ 2 files changed, 8 insertions(+)
+
+diff --git a/Core/Netplay/Mister/MisterNetplay.cpp b/Core/Netplay/Mister/MisterNetplay.cpp
+index 28ed940d..03b0603e 100644
+--- a/Core/Netplay/Mister/MisterNetplay.cpp
++++ b/Core/Netplay/Mister/MisterNetplay.cpp
+@@ -154,6 +154,12 @@ bool MisterNetplay::LocalInfo(netplay::LocalInfo* li, string* game)
+ 
+ bool MisterNetplay::Start(const MisterNetplayConfig& cfg)
+ {
++	// A second start (a double click) must not end the running session: the
++	// peer would see us leave.
++	if(_running) {
++		Message("Netplay: already running (stop it first)");
++		return false;
++	}
+ 	Stop();
+ 	netplay::LocalInfo li;
+ 	string game;
+diff --git a/UI/Windows/MisterNetplayWindow.axaml.cs b/UI/Windows/MisterNetplayWindow.axaml.cs
+index 25129d3a..2da4bec2 100644
+--- a/UI/Windows/MisterNetplayWindow.axaml.cs
++++ b/UI/Windows/MisterNetplayWindow.axaml.cs
+@@ -142,6 +142,7 @@ namespace Mesen.Windows
+ 
+ 		private bool Start(bool host, string room, string peer, bool useServer)
+ 		{
++			if(MisterNetplayApi.MisterNetplayIsActive()) return false;
+ 			bool ok = MisterNetplayApi.MisterNetplayStart(host, peer, Cfg.Port, useServer ? Cfg.Server.Trim() : "", Cfg.Key.Trim(), Cfg.Name.Trim(), Cfg.Direct, room, (byte)Math.Clamp(Cfg.Delay, 2, 15));
+ 			ConfigManager.Config.Save();
+ 			UpdateStatus();
+@@ -178,6 +179,7 @@ namespace Mesen.Windows
+ 
+ 		private async void Join_OnClick(object? sender, RoutedEventArgs e)
+ 		{
++			if(_busy || MisterNetplayApi.MisterNetplayIsActive()) return;
+ 			if(this.GetControl<ListBox>("lstRooms").SelectedItem is not MisterNetplayRoom r) {
+ 				SetStatus("Select a room first");
+ 				return;
+-- 
+2.43.0
+

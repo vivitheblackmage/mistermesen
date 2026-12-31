@@ -1,0 +1,114 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Sun, 01 Nov 2026 22:00:19 +0000
+Subject: [PATCH 07/13] MiSTer netplay: two standard controllers during a
+ session
+
+Mesen's default has no controller on port 2, so player 2's input never reached
+the game in Mesen while the MiSTer applied it: the two sides drifted apart as
+soon as player 2's buttons mattered (Gun.Smoke co-op, after about 30 s).
+During a session ports 1 and 2 are standard controllers, the expansion port
+and mapper input are off, and the automatic input configuration from the game
+database is off; restored afterwards. The settings are put back when the UI
+applies its own config during a session. The test log records whether player
+2's controller was polled on every frame.
+---
+ Core/Netplay/Mister/MisterNetplay.cpp | 34 ++++++++++++++++++++++++++-
+ Core/Netplay/Mister/MisterNetplay.h   |  3 +++
+ 2 files changed, 36 insertions(+), 1 deletion(-)
+
+diff --git a/Core/Netplay/Mister/MisterNetplay.cpp b/Core/Netplay/Mister/MisterNetplay.cpp
+index b224e9a9..b9f683f8 100644
+--- a/Core/Netplay/Mister/MisterNetplay.cpp
++++ b/Core/Netplay/Mister/MisterNetplay.cpp
+@@ -330,6 +330,7 @@ bool MisterNetplay::SetInput(BaseControlDevice* device)
+ 		// player 2's port: the value fetched at this tick for port 0
+ 		if(_state != FS_RUN) return false;
+ 		WritePad(device, _cur2);
++		_p2Polled = true;
+ 		return true;
+ 	}
+ 
+@@ -358,7 +359,8 @@ bool MisterNetplay::SetInput(BaseControlDevice* device)
+ 				uint32_t h = 2166136261u;
+ 				for(uint32_t i = 0; i < ram.Size; i++) h = (h ^ ((uint8_t*)ram.Memory)[i]) * 16777619u;
+ 				uint64_t t = now_ms();
+-				fprintf(_testLog, "%u %02x %02x %08x %llu %llu %llu %llu\n", _frame, p1, p2, h, (unsigned long long)t, (unsigned long long)(t - waitStart), (unsigned long long)(tLocked - tEnter), (unsigned long long)(tEnter - _lastExit));
++				fprintf(_testLog, "%u %02x %02x %08x %llu %llu %llu %llu %d\n", _frame, p1, p2, h, (unsigned long long)t, (unsigned long long)(t - waitStart), (unsigned long long)(tLocked - tEnter), (unsigned long long)(tEnter - _lastExit), (int)_p2Polled);
++				_p2Polled = false;
+ 			}
+ 			WritePad(device, p1);
+ 			_lastExit = now_ms();
+@@ -394,11 +396,40 @@ void MisterNetplay::ApplySettings(const netplay::Settings& s)
+ 	cfg.AdaptiveSpriteLimit = false;
+ 	cfg.EnableOamDecay = false;
+ 	cfg.InputScanline = 241;
++	ForceControllers(cfg);
+ 	es->SetNesConfig(cfg);
+ 	emu.RunAheadFrames = 0;
+ 	es->SetEmulationConfig(emu);
+ }
+ 
++// Two standard controllers, nothing else: Mesen's default has no controller on
++// port 2 (player 2's input would never reach the game), and the game database
++// may pick a Zapper or another device by itself.
++void MisterNetplay::ForceControllers(NesConfig& cfg)
++{
++	cfg.Port1.Type = ControllerType::NesController;
++	cfg.Port2.Type = ControllerType::NesController;
++	cfg.ExpPort.Type = ControllerType::None;
++	cfg.MapperInput.Type = ControllerType::None;
++	cfg.AutoConfigureInput = false;
++}
++
++// The UI may apply its own config during a session (settings window, shortcuts):
++// put the controllers back before the next frame's input poll.
++void MisterNetplay::KeepControllers()
++{
++	if(!_overridden) return;
++	EmuSettings* es = _emu->GetSettings();
++	NesConfig& cur = es->GetNesConfig();
++	if(cur.Port1.Type == ControllerType::NesController && cur.Port2.Type == ControllerType::NesController
++	   && cur.ExpPort.Type == ControllerType::None && cur.MapperInput.Type == ControllerType::None && !cur.AutoConfigureInput) {
++		return;
++	}
++	NesConfig cfg = cur;
++	ForceControllers(cfg);
++	es->SetNesConfig(cfg);
++}
++
+ void MisterNetplay::RestoreSettings()
+ {
+ 	if(!_overridden) return;
+@@ -456,6 +487,7 @@ void MisterNetplay::Run()
+ 	while(!_quit) {
+ 		uint64_t now = now_ms();
+ 		udp.Tick(now);
++		KeepControllers();
+ 		LinkStep();
+ 		s.step(now);
+ 		LinkStep();
+diff --git a/Core/Netplay/Mister/MisterNetplay.h b/Core/Netplay/Mister/MisterNetplay.h
+index 795938e8..0556d465 100644
+--- a/Core/Netplay/Mister/MisterNetplay.h
++++ b/Core/Netplay/Mister/MisterNetplay.h
+@@ -64,6 +64,8 @@ private:
+ 	void PowerCycle();
+ 	void ApplySettings(const netplay::Settings& s);
+ 	void RestoreSettings();
++	void ForceControllers(NesConfig& cfg);
++	void KeepControllers();
+ 	void Message(const string& text);
+ 	bool LocalInfo(netplay::LocalInfo* li, string* game);
+ 	uint8_t ReadPad(BaseControlDevice* device);
+@@ -98,6 +100,7 @@ private:
+ 	uint32_t _testPadSeed = 0;
+ 	FILE* _testLog = nullptr;
+ 	bool _quiet = false;
++	bool _p2Polled = false;   // test log: player 2's controller was polled since the last tick
+ 	uint64_t _lastExit = 0;
+ 	IConsole* _lastConsole = nullptr;
+ };
+-- 
+2.43.0
+

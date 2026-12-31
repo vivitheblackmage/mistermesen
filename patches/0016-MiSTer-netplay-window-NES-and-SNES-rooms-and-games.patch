@@ -1,0 +1,221 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Sat, 28 Nov 2026 01:17:47 +0000
+Subject: [PATCH 16/16] MiSTer netplay window: NES and SNES rooms and games
+---
+ UI/Windows/MisterNetplayWindow.axaml    |  2 +-
+ UI/Windows/MisterNetplayWindow.axaml.cs | 65 +++++++++++++++----------
+ 2 files changed, 40 insertions(+), 27 deletions(-)
+
+diff --git a/UI/Windows/MisterNetplayWindow.axaml b/UI/Windows/MisterNetplayWindow.axaml
+index c66576ae..a62408fd 100644
+--- a/UI/Windows/MisterNetplayWindow.axaml
++++ b/UI/Windows/MisterNetplayWindow.axaml
+@@ -48,7 +48,7 @@
+ 				<TextBlock Grid.Row="2" Grid.Column="0" Text="Game folder" VerticalAlignment="Center" Margin="0,4,6,0" ToolTip.Tip="Where Mesen looks for a room's game (the same file as the host's)" />
+ 				<DockPanel Grid.Row="2" Grid.Column="1" Grid.ColumnSpan="3" Margin="0,4,0,0">
+ 					<Button DockPanel.Dock="Right" Content="..." Click="BrowseFolder_OnClick" Margin="4,0,0,0" />
+-					<TextBox Text="{Binding GameFolder}" Watermark="optional: your NES games folder" />
++					<TextBox Text="{Binding GameFolder}" Watermark="optional: your NES and SNES games folder" />
+ 				</DockPanel>
+ 
+ 				<CheckBox Grid.Row="3" Grid.Column="1" Grid.ColumnSpan="3" IsChecked="{Binding Direct}" Content="Connect directly to the other player when possible" Margin="0,4,0,0" />
+diff --git a/UI/Windows/MisterNetplayWindow.axaml.cs b/UI/Windows/MisterNetplayWindow.axaml.cs
+index deafdfef..a7bb2790 100644
+--- a/UI/Windows/MisterNetplayWindow.axaml.cs
++++ b/UI/Windows/MisterNetplayWindow.axaml.cs
+@@ -21,6 +21,8 @@ using Path = System.IO.Path;
+ namespace Mesen.Windows
+ {
+ 	// A room on the netplay-server (one line of /rooms)
++	public record ServerGame(string File, string Core);
++
+ 	public class MisterNetplayRoom
+ 	{
+ 		public string Id { get; set; } = "";
+@@ -29,6 +31,7 @@ namespace Mesen.Windows
+ 		public string Host { get; set; } = "";
+ 		public string Game { get; set; } = "";
+ 		public string Opponent { get; set; } = "";
++		public string Core { get; set; } = "NES";
+ 		public string Who { get; set; } = "";
+ 		public string Note { get; set; } = "";
+ 	}
+@@ -45,7 +48,7 @@ namespace Mesen.Windows
+ 		private static readonly Dictionary<string, (long size, DateTime time, string md5)> _md5Cache = new();
+ 
+ 		private readonly ObservableCollection<MisterNetplayRoom> _rooms = new();
+-		private Dictionary<string, string> _serverGames = new(); // md5 -> file name on the server
++		private Dictionary<string, ServerGame> _serverGames = new(); // md5 -> file name on the server
+ 		private readonly DispatcherTimer _statusTimer;
+ 		private readonly DispatcherTimer _roomTimer;
+ 		private bool _busy = false;
+@@ -212,14 +215,16 @@ namespace Mesen.Windows
+ 			}
+ 			_refreshing = true;
+ 			try {
+-				string rooms = await _http.GetStringAsync($"{url}/rooms?{KeyArg}&core=NES");
+-				string roms = "";
+-				try { roms = await _http.GetStringAsync($"{url}/roms?{KeyArg}"); } catch { }
+-
+-				Dictionary<string, string> games = new();
+-				foreach(string line in roms.Split('\n')) {
+-					string[] f = line.Trim('\r').Split(' ', 3);   // md5 size name
+-					if(f.Length == 3 && f[0].Length == 32) games[f[0]] = f[2];
++				// the rooms and the server's games of both systems Mesen plays with a MiSTer
++				string rooms = await _http.GetStringAsync($"{url}/rooms?{KeyArg}&core=NES") + "\n" + await _http.GetStringAsync($"{url}/rooms?{KeyArg}&core=SNES");
++				Dictionary<string, ServerGame> games = new();
++				foreach(string core in Cores) {
++					string roms = "";
++					try { roms = await _http.GetStringAsync($"{url}/roms?{KeyArg}&core={core}"); } catch { }
++					foreach(string line in roms.Split('\n')) {
++						string[] f = line.Trim('\r').Split(' ', 3);   // md5 size name
++						if(f.Length == 3 && f[0].Length == 32) games[f[0]] = new ServerGame(f[2], core);
++					}
+ 				}
+ 				_serverGames = games;
+ 
+@@ -229,7 +234,8 @@ namespace Mesen.Windows
+ 				foreach(string line in rooms.Split('\n')) {
+ 					string[] f = line.Trim('\r').Split('\t');      // id state core md5 name game opponent
+ 					if(f.Length < 7 || f[0].Length != 8 || f[3].Length != 32) continue;
+-					MisterNetplayRoom r = new() { Id = f[0], State = f[1], Md5 = f[3], Host = f[4], Game = f[5], Opponent = f[6] };
++					MisterNetplayRoom r = new() { Id = f[0], State = f[1], Core = f[2], Md5 = f[3], Host = f[4], Game = f[5], Opponent = f[6] };
++					if(r.Core != "NES") r.Game += $" ({r.Core})";
+ 					if(r.State == "waiting") {
+ 						r.Who = r.Host;
+ 						r.Note = r.Md5 == mine ? "game loaded" : games.ContainsKey(r.Md5) ? "game on the server" : "join to find the game";
+@@ -304,8 +310,8 @@ namespace Mesen.Windows
+ 			if(_serverGames.Count > 0) {
+ 				MenuItem server = new() { Header = "From the server" };
+ 				List<object> sub = new();
+-				foreach(KeyValuePair<string, string> g in _serverGames.OrderBy(g => g.Value, StringComparer.OrdinalIgnoreCase)) {
+-					string md5 = g.Key, name = Path.GetFileNameWithoutExtension(g.Value);
++				foreach(KeyValuePair<string, ServerGame> g in _serverGames.OrderBy(g => g.Value.File, StringComparer.OrdinalIgnoreCase)) {
++					string md5 = g.Key, name = Path.GetFileNameWithoutExtension(g.Value.File) + (g.Value.Core != "NES" ? $" ({g.Value.Core})" : "");
+ 					sub.Add(MenuItem(name, () => HostGame(md5, name)));
+ 				}
+ 				server.ItemsSource = sub;
+@@ -313,7 +319,7 @@ namespace Mesen.Windows
+ 			}
+ 
+ 			List<RecentItem> recent = ConfigManager.Config.RecentFiles.Items
+-				.Where(i => !i.RomFile.Compressed && i.RomFile.Exists && i.RomFile.Path.EndsWith(".nes", StringComparison.OrdinalIgnoreCase))
++				.Where(i => !i.RomFile.Compressed && i.RomFile.Exists && IsGameFile(i.RomFile.Path))
+ 				.Take(10).ToList();
+ 			if(recent.Count > 0) {
+ 				MenuItem rec = new() { Header = "Recent games" };
+@@ -322,7 +328,7 @@ namespace Mesen.Windows
+ 			}
+ 
+ 			items.Add(MenuItem("Choose a file...", async () => {
+-				string? file = await FileDialogHelper.OpenFile(null, this, FileDialogHelper.NesExt);
++				string? file = await FileDialogHelper.OpenFile(null, this, GameExts);
+ 				if(file != null) HostFile(file);
+ 			}));
+ 
+@@ -358,7 +364,7 @@ namespace Mesen.Windows
+ 		private void HostDirect_OnClick(object? sender, RoutedEventArgs e)
+ 		{
+ 			if(MisterNetplayApi.GetRomMd5().Length != 32) {
+-				Fail("Load an NES game first (File > Open).");
++				Fail("Load an NES or SNES game first (File > Open).");
+ 				return;
+ 			}
+ 			Start(true, "", "", false);
+@@ -399,9 +405,9 @@ namespace Mesen.Windows
+ 
+ 			string? path = null;
+ 			try {
+-				if(_serverGames.TryGetValue(md5, out string? file)) {
++				if(_serverGames.TryGetValue(md5, out ServerGame? sg)) {
+ 					Busy($"Downloading {name}...");
+-					path = await Download(file, md5);
++					path = await Download(sg, md5);
+ 				} else {
+ 					Busy($"Looking for {name}...");
+ 					List<string> folders = new();
+@@ -417,7 +423,7 @@ namespace Mesen.Windows
+ 			if(path == null) {
+ 				Busy("");
+ 				this.GetControl<TextBlock>("txtStatus").Text = $"Pick your copy of {name} (it must be the same file as the host's).";
+-				path = await FileDialogHelper.OpenFile(Cfg.GameFolder.Trim().Length > 0 ? Cfg.GameFolder.Trim() : null, this, FileDialogHelper.NesExt);
++				path = await FileDialogHelper.OpenFile(Cfg.GameFolder.Trim().Length > 0 ? Cfg.GameFolder.Trim() : null, this, GameExts);
+ 				if(path == null) { UpdateStatus(); return false; }
+ 				if(Md5OfFile(path) != md5) {
+ 					Fail($"That file is a different version of {name} (not the same file as the host's).");
+@@ -434,7 +440,7 @@ namespace Mesen.Windows
+ 			for(int i = 0; loaded && i < 30 && MisterNetplayApi.GetRomMd5().Length != 32; i++) await Task.Delay(100);
+ 			string now = MisterNetplayApi.GetRomMd5();
+ 			if(!loaded || now.Length != 32 || (md5 != null && now != md5)) {
+-				Fail("Could not load " + Path.GetFileName(path) + " (only NES games).");
++				Fail("Could not load " + Path.GetFileName(path) + " (only NES and SNES games).");
+ 				return false;
+ 			}
+ 			ConfigManager.Config.RecentFiles.AddRecentFile(path, null);
+@@ -444,7 +450,7 @@ namespace Mesen.Windows
+ 		private static string? FindLocal(string md5, string name, List<string> recentFiles, List<string> folders)
+ 		{
+ 			List<string> candidates = new();
+-			candidates.AddRange(recentFiles.Where(f => f.EndsWith(".nes", StringComparison.OrdinalIgnoreCase)));
++			candidates.AddRange(recentFiles.Where(IsGameFile));
+ 			foreach(string dir in recentFiles.Select(f => Path.GetDirectoryName(f) ?? "").Where(d => d.Length > 0).Distinct()) {
+ 				candidates.AddRange(SafeFiles(dir, false));
+ 			}
+@@ -465,7 +471,7 @@ namespace Mesen.Windows
+ 			try {
+ 				if(!Directory.Exists(dir)) return Array.Empty<string>();
+ 				EnumerationOptions o = new() { RecurseSubdirectories = recursive, MaxRecursionDepth = 5, IgnoreInaccessible = true, MatchCasing = MatchCasing.CaseInsensitive };
+-				return Directory.EnumerateFiles(dir, "*.nes", o).Take(20000).ToList();
++				return Directory.EnumerateFiles(dir, "*", o).Where(IsGameFile).Take(20000).ToList();
+ 			} catch {
+ 				return Array.Empty<string>();
+ 			}
+@@ -475,7 +481,7 @@ namespace Mesen.Windows
+ 		{
+ 			try {
+ 				FileInfo fi = new(path);
+-				if(!fi.Exists || fi.Length > 4 * 1024 * 1024) return "";
++				if(!fi.Exists || fi.Length > MaxGame) return "";
+ 				lock(_md5Cache) {
+ 					if(_md5Cache.TryGetValue(path, out var c) && c.size == fi.Length && c.time == fi.LastWriteTimeUtc) return c.md5;
+ 				}
+@@ -490,17 +496,18 @@ namespace Mesen.Windows
+ 		}
+ 
+ 		// The server's game, into <Mesen home>/NetplayGames, checked against its md5
+-		private async Task<string> Download(string file, string md5)
++		private async Task<string> Download(ServerGame game, string md5)
+ 		{
+ 			string folder = Path.Combine(ConfigManager.HomeFolder, "NetplayGames");
+ 			Directory.CreateDirectory(folder);
++			string file = game.File;
+ 			string safe = string.Concat(file.Where(ch => !Path.GetInvalidFileNameChars().Contains(ch)));
+-			if(safe.Length == 0 || safe.StartsWith(".")) safe = md5 + ".nes";
++			if(safe.Length == 0 || safe.StartsWith(".") || !IsGameFile(safe)) safe = md5 + (game.Core == "SNES" ? ".sfc" : ".nes");
+ 			string path = Path.Combine(folder, safe);
+ 
+ 			if(Md5OfFile(path) != md5) {
+-				byte[] data = await _http.GetByteArrayAsync($"{ServerUrl()}/rom?{KeyArg}&name={Uri.EscapeDataString(file)}");
+-				if(data.Length > 4 * 1024 * 1024 || Md5Hex(data) != md5) {
++				byte[] data = await _http.GetByteArrayAsync($"{ServerUrl()}/rom?{KeyArg}&core={game.Core}&name={Uri.EscapeDataString(file)}");
++				if(data.Length > MaxGame || Md5Hex(data) != md5) {
+ 					throw new Exception("the file from the server does not match");
+ 				}
+ 				await File.WriteAllBytesAsync(path, data);
+@@ -508,6 +515,12 @@ namespace Mesen.Windows
+ 			return path;
+ 		}
+ 
++		// the systems Mesen plays with a MiSTer, their game files (SNES up to 16 MB, as the server reads)
++		private static readonly string[] Cores = { "NES", "SNES" };
++		private static readonly string[] GameExts = { FileDialogHelper.NesExt, "sfc", "smc" };
++		private const long MaxGame = 16 * 1024 * 1024;
++		private static bool IsGameFile(string path) => GameExts.Any(e => path.EndsWith("." + e, StringComparison.OrdinalIgnoreCase));
++
+ 		private static string Md5Hex(byte[] data)
+ 		{
+ 			return Convert.ToHexString(MD5.HashData(data)).ToLowerInvariant();
+-- 
+2.43.0
+

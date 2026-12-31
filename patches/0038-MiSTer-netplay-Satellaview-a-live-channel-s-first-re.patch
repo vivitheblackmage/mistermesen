@@ -1,0 +1,49 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Wed, 09 Dec 2026 19:33:31 +0000
+Subject: [PATCH 38/40] MiSTer netplay: Satellaview, a live channel's first
+ read wakes the HTTP thread at once
+
+The HTTP thread's wait did not look at the live channel: a program that
+started reading one waited for the next broadcast poll (up to 30 s of
+"Joining..." in the boss fight). MNP_BSX_LOG=1 writes the BS-X log lines
+to stderr, for tests without a window.
+---
+ Core/Netplay/Mister/MnpBsxNet.cpp | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/Core/Netplay/Mister/MnpBsxNet.cpp b/Core/Netplay/Mister/MnpBsxNet.cpp
+index 6c6c4443..c2b42414 100644
+--- a/Core/Netplay/Mister/MnpBsxNet.cpp
++++ b/Core/Netplay/Mister/MnpBsxNet.cpp
+@@ -144,6 +144,9 @@ void MnpBsxNet::SetLog(std::function<void(const std::string&)> log)
+ void MnpBsxNet::Log(const std::string& line)
+ {
+ 	if(_log) _log("[BS-X] " + line);
++	// MNP_BSX_LOG=1 (tests without a window): the same lines on stderr
++	static const bool toStderr = getenv("MNP_BSX_LOG") != nullptr;
++	if(toStderr) fprintf(stderr, "[BS-X] %s\n", line.c_str());
+ }
+ 
+ std::string MnpBsxNet::KeyArg()
+@@ -171,6 +174,9 @@ bool MnpBsxNet::File(uint16_t lci, int n, std::vector<uint8_t>& out)
+ 			std::lock_guard<std::mutex> g(_mtx);
+ 			wake = _liveLci != lci;
+ 			_liveLci = lci;
++			// (the HTTP thread's wait looks at _httpKick: without it a program
++			// that starts reading waited for the next broadcast poll, 30 s)
++			if(wake) _httpKick = true;
+ 			_liveAsked = std::chrono::steady_clock::now();
+ 			auto it = _liveData.find(lci);
+ 			if(n == 0 && it != _liveData.end()) {
+@@ -426,6 +432,7 @@ void MnpBsxNet::Run()
+ 			nextLive = now + std::chrono::milliseconds(LIVE_MS);
+ 			std::string body;
+ 			int code = Get("/bsx/ch?" + KeyArg() + "&lci=" + std::to_string(lci) + "&rt=1" + Who(), &body);
++			if(code != 200) Log("live channel " + std::to_string(lci) + ": " + std::to_string(code));
+ 			uint32_t v = 0;
+ 			MnpBsxFiles got;
+ 			std::lock_guard<std::mutex> g(_mtx);
+-- 
+2.43.0
+

@@ -1,0 +1,621 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Sun, 01 Nov 2026 21:26:12 +0000
+Subject: [PATCH 06/13] MiSTer netplay: sockets in Utilities/UdpSocket, no
+ deprecated CRT calls
+
+Core is built on Windows without language extensions, where windows.h does not
+compile: the socket calls move to a small UdpSocket class in Utilities (next to
+Mesen's own Socket), and Core/Netplay/Mister is plain C++. getenv/fopen are
+replaced (MSVC treats their deprecation warnings as errors).
+---
+ Core/Netplay/Mister/MisterNetplay.cpp |  38 ++++++-
+ Core/Netplay/Mister/MisterNetplay.h   |   1 +
+ Core/Netplay/Mister/MnpMd5.cpp        |  15 +--
+ Core/Netplay/Mister/MnpUdp.cpp        | 134 +++++------------------
+ Core/Netplay/Mister/MnpUdp.h          |   8 +-
+ Utilities/UdpSocket.cpp               | 146 ++++++++++++++++++++++++++
+ Utilities/UdpSocket.h                 |  34 ++++++
+ Utilities/Utilities.vcxproj           |   2 +
+ 8 files changed, 253 insertions(+), 125 deletions(-)
+ create mode 100644 Utilities/UdpSocket.cpp
+ create mode 100644 Utilities/UdpSocket.h
+
+diff --git a/Core/Netplay/Mister/MisterNetplay.cpp b/Core/Netplay/Mister/MisterNetplay.cpp
+index 03b0603e..b224e9a9 100644
+--- a/Core/Netplay/Mister/MisterNetplay.cpp
++++ b/Core/Netplay/Mister/MisterNetplay.cpp
+@@ -16,6 +16,32 @@
+ 
+ using namespace netplay;
+ 
++// getenv/fopen without MSVC's deprecation warnings (warnings are errors there)
++static string GetEnv(const char* name)
++{
++#ifdef _MSC_VER
++	char* v = nullptr;
++	size_t n = 0;
++	if(_dupenv_s(&v, &n, name) || !v) return "";
++	string s = v;
++	free(v);
++	return s;
++#else
++	const char* v = getenv(name);
++	return v ? v : "";
++#endif
++}
++
++static FILE* OpenWrite(const string& path)
++{
++#ifdef _MSC_VER
++	FILE* f = nullptr;
++	return fopen_s(&f, path.c_str(), "w") ? nullptr : f;
++#else
++	return fopen(path.c_str(), "w");
++#endif
++}
++
+ static shared_ptr<MisterNetplay> _instance;
+ static MisterNetplayConfig _autoCfg;
+ static bool _autoStart = false;
+@@ -52,8 +78,8 @@ void MisterNetplay::Init(Emulator* emu)
+ 	if(_instance) return;
+ 	_instance = std::make_shared<MisterNetplay>(emu);
+ 	emu->GetNotificationManager()->RegisterNotificationListener(_instance);
+-	const char* env = getenv("MESEN_NETPLAY");
+-	if(env && ParseConfig(env, _autoCfg)) _autoStart = true;
++	string env = GetEnv("MESEN_NETPLAY");
++	if(!env.empty() && ParseConfig(env, _autoCfg)) _autoStart = true;
+ }
+ 
+ shared_ptr<MisterNetplay> MisterNetplay::Get()
+@@ -69,8 +95,10 @@ void MisterNetplay::Shutdown()
+ 
+ MisterNetplay::MisterNetplay(Emulator* emu) : _emu(emu)
+ {
+-	if(const char* p = getenv("MNP_TESTPAD")) _testPadSeed = (uint32_t)strtoul(p, nullptr, 10) | 1;
+-	if(const char* l = getenv("MNP_TESTLOG")) _testLog = fopen(l, "w");
++	string pad = GetEnv("MNP_TESTPAD"), log = GetEnv("MNP_TESTLOG");
++	if(!pad.empty()) _testPadSeed = (uint32_t)strtoul(pad.c_str(), nullptr, 10) | 1;
++	if(!log.empty()) _testLog = OpenWrite(log);
++	_quiet = !GetEnv("MNP_QUIET").empty();
+ }
+ 
+ MisterNetplay::~MisterNetplay()
+@@ -87,7 +115,7 @@ void MisterNetplay::Message(const string& text)
+ 		std::lock_guard<std::mutex> g(_msgLock);
+ 		_status = text;
+ 	}
+-	if(!getenv("MNP_QUIET")) MessageManager::DisplayMessage("Netplay", text);
++	if(!_quiet) MessageManager::DisplayMessage("Netplay", text);
+ 	if(_testLog) { fprintf(_testLog, "# %llu %s\n", (unsigned long long)now_ms(), text.c_str()); fflush(_testLog); }
+ }
+ 
+diff --git a/Core/Netplay/Mister/MisterNetplay.h b/Core/Netplay/Mister/MisterNetplay.h
+index 83783522..795938e8 100644
+--- a/Core/Netplay/Mister/MisterNetplay.h
++++ b/Core/Netplay/Mister/MisterNetplay.h
+@@ -97,6 +97,7 @@ private:
+ 	// test hooks (MNP_TESTPAD, MNP_TESTLOG)
+ 	uint32_t _testPadSeed = 0;
+ 	FILE* _testLog = nullptr;
++	bool _quiet = false;
+ 	uint64_t _lastExit = 0;
+ 	IConsole* _lastConsole = nullptr;
+ };
+diff --git a/Core/Netplay/Mister/MnpMd5.cpp b/Core/Netplay/Mister/MnpMd5.cpp
+index 7bc3f45d..ed3c0c4d 100644
+--- a/Core/Netplay/Mister/MnpMd5.cpp
++++ b/Core/Netplay/Mister/MnpMd5.cpp
+@@ -1,7 +1,7 @@
+ #include "pch.h"
+ #include "Netplay/Mister/MnpMd5.h"
+-#include <stdio.h>
+ #include <string.h>
++#include <fstream>
+ 
+ namespace netplay {
+ 
+@@ -79,14 +79,15 @@ void Md5::Final(uint8_t out[16])
+ 
+ bool Md5::OfFile(const std::string& path, uint8_t out[16])
+ {
+-	FILE* f = fopen(path.c_str(), "rb");
++	std::ifstream f(path, std::ios::binary);
+ 	if(!f) return false;
+ 	Md5 m;
+-	uint8_t buf[16384];
+-	size_t n;
+-	while((n = fread(buf, 1, sizeof(buf), f)) > 0) m.Update(buf, n);
+-	bool ok = !ferror(f);
+-	fclose(f);
++	char buf[16384];
++	while(f.read(buf, sizeof(buf)) || f.gcount() > 0) {
++		m.Update((const uint8_t*)buf, (size_t)f.gcount());
++		if(f.eof()) break;
++	}
++	bool ok = !f.bad();
+ 	m.Final(out);
+ 	return ok;
+ }
+diff --git a/Core/Netplay/Mister/MnpUdp.cpp b/Core/Netplay/Mister/MnpUdp.cpp
+index 6ddf111c..5a700df4 100644
+--- a/Core/Netplay/Mister/MnpUdp.cpp
++++ b/Core/Netplay/Mister/MnpUdp.cpp
+@@ -1,38 +1,16 @@
+ #include "pch.h"
+-#ifdef _WIN32
+-#include <winsock2.h>
+-#include <ws2tcpip.h>
+-#else
+-#include <netinet/in.h>
+-#endif
+ #include "Netplay/Mister/MnpUdp.h"
+ #include <stdio.h>
+ #include <string.h>
+ #include <ctype.h>
++#include <stdlib.h>
+ #include <chrono>
+ 
+-#ifdef _WIN32
+-#pragma comment(lib, "ws2_32.lib")
+-#define MNP_CLOSE(fd) closesocket((SOCKET)(fd))
+-#define MNP_BAD ((intptr_t)INVALID_SOCKET)
+-typedef int socklen_t;
+-typedef SOCKET mnp_socket_t;
+-#else
+-#include <sys/socket.h>
+-#include <arpa/inet.h>
+-#include <netdb.h>
+-#include <unistd.h>
+-#include <fcntl.h>
+-#define MNP_CLOSE(fd) ::close((int)(fd))
+-#define MNP_BAD ((intptr_t)-1)
+-typedef int mnp_socket_t;
+-#endif
+-
+ namespace netplay {
+ 
+-static NetAddr from_sa(const sockaddr_in& a) { NetAddr n; n.ip = a.sin_addr.s_addr; n.port = a.sin_port; return n; }
+-static sockaddr_in to_sa(const NetAddr& n) { sockaddr_in a {}; a.sin_family = AF_INET; a.sin_addr.s_addr = n.ip; a.sin_port = n.port; return a; }
+-#define FD ((mnp_socket_t)_fd)
++// byte order helpers that work on any host (NetAddr holds network order bytes)
++static uint32_t ntoh32(uint32_t v) { const uint8_t* b = (const uint8_t*)&v; return (uint32_t)b[0] << 24 | (uint32_t)b[1] << 16 | (uint32_t)b[2] << 8 | b[3]; }
++static uint16_t ntoh16(uint16_t v) { const uint8_t* b = (const uint8_t*)&v; return (uint16_t)(b[0] << 8 | b[1]); }
+ 
+ uint64_t now_ms()
+ {
+@@ -42,27 +20,7 @@ uint64_t now_ms()
+ 
+ bool net_init()
+ {
+-#ifdef _WIN32
+-	static bool done = false;
+-	if(!done) {
+-		WSADATA w;
+-		if(WSAStartup(MAKEWORD(2, 2), &w) != 0) return false;
+-		done = true;
+-	}
+-#endif
+-	return true;
+-}
+-
+-static bool set_nonblock(intptr_t fdi)
+-{
+-#ifdef _WIN32
+-	u_long one = 1;
+-	return ioctlsocket((SOCKET)fdi, FIONBIO, &one) == 0;
+-#else
+-	int fd = (int)fdi;
+-	int fl = fcntl(fd, F_GETFL, 0);
+-	return fl >= 0 && fcntl(fd, F_SETFL, fl | O_NONBLOCK) == 0;
+-#endif
++	return UdpSocket::Init();
+ }
+ 
+ // Player names: letters, digits, space and -_. , at most 16; common accented
+@@ -111,44 +69,33 @@ static void split_hostport(const std::string& in, uint16_t def, std::string& hos
+ 
+ static bool resolve(const std::string& host, uint16_t port, NetAddr* out)
+ {
+-	addrinfo hints {}, *res = nullptr;
+-	hints.ai_family = AF_INET;
+-	hints.ai_socktype = SOCK_DGRAM;
+-	char ps[8];
+-	snprintf(ps, sizeof(ps), "%u", port);
+-	if(getaddrinfo(host.c_str(), ps, &hints, &res) || !res) return false;
+-	sockaddr_in a;
+-	memcpy(&a, res->ai_addr, sizeof(a));
+-	freeaddrinfo(res);
+-	*out = from_sa(a);
+-	return true;
++	return UdpSocket::Resolve(host, port, out->ip, out->port);
+ }
+ 
+ static bool parse_addr(const std::string& s, NetAddr* out)
+ {
+ 	size_t c = s.rfind(':');
+ 	if(c == std::string::npos || c > 15) return false;
+-	std::string ip = s.substr(0, c);
+ 	char* end = nullptr;
+ 	unsigned long port = strtoul(s.c_str() + c + 1, &end, 10);
+ 	if(!end || *end || !port || port > 65535) return false;
+-	sockaddr_in a {};
+-	a.sin_family = AF_INET;
+-	if(inet_pton(AF_INET, ip.c_str(), &a.sin_addr) != 1 || !a.sin_addr.s_addr) return false;
+-	a.sin_port = htons((uint16_t)port);
+-	*out = from_sa(a);
++	NetAddr a;
++	if(!UdpSocket::ParseIPv4(s.substr(0, c), a.ip) || !a.ip) return false;
++	uint8_t pb[2] = { (uint8_t)(port >> 8), (uint8_t)port };
++	memcpy(&a.port, pb, 2);
++	*out = a;
+ 	return true;
+ }
+ 
+ static bool unicast(const NetAddr& a)
+ {
+-	uint32_t ip = ntohl(a.ip);
++	uint32_t ip = ntoh32(a.ip);
+ 	return ip && (ip >> 28) != 0xE && (ip >> 28) != 0xF;
+ }
+ 
+ static bool is_private(const NetAddr& a)
+ {
+-	uint32_t ip = ntohl(a.ip);
++	uint32_t ip = ntoh32(a.ip);
+ 	return (ip >> 24) == 10 || (ip >> 20) == 0xAC1 || (ip >> 16) == 0xC0A8 || (ip >> 24) == 127 || (ip >> 16) == 0xA9FE;
+ }
+ 
+@@ -179,23 +126,12 @@ static int split_fields(const char* b, size_t n, std::string* f, int max)
+ Udp::~Udp()
+ {
+ 	Leave();
+-	if(_open) MNP_CLOSE(_fd);
++	_sock.Close();
+ }
+ 
+ bool Udp::OpenDirect(uint16_t port, const std::string& peer)
+ {
+-	if(!net_init()) return false;
+-	_fd = (intptr_t)socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+-	if(_fd == MNP_BAD) return false;
+-	_open = true;
+-	int one = 1;
+-	setsockopt(FD, SOL_SOCKET, SO_REUSEADDR, (const char*)&one, sizeof(one));
+-	set_nonblock(_fd);
+-	sockaddr_in a {};
+-	a.sin_family = AF_INET;
+-	a.sin_addr.s_addr = htonl(INADDR_ANY);
+-	a.sin_port = htons(peer.empty() ? port : 0);
+-	if(bind(FD, (sockaddr*)&a, sizeof(a)) < 0) return false;
++	if(!_sock.Open(peer.empty() ? port : 0)) return false;
+ 	if(!peer.empty()) {
+ 		std::string h;
+ 		uint16_t p;
+@@ -208,16 +144,7 @@ bool Udp::OpenDirect(uint16_t port, const std::string& peer)
+ 
+ bool Udp::OpenServer(const UdpConfig& c, const ServerReg& r)
+ {
+-	if(!net_init()) return false;
+-	_fd = (intptr_t)socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+-	if(_fd == MNP_BAD) return false;
+-	_open = true;
+-	set_nonblock(_fd);
+-	sockaddr_in a {};
+-	a.sin_family = AF_INET;
+-	a.sin_addr.s_addr = htonl(INADDR_ANY);
+-	if(bind(FD, (sockaddr*)&a, sizeof(a)) < 0) return false;
+-
++	if(!_sock.Open(0)) return false;
+ 	std::string h;
+ 	uint16_t port;
+ 	split_hostport(c.server, c.port, h, port);
+@@ -231,17 +158,10 @@ bool Udp::OpenServer(const UdpConfig& c, const ServerReg& r)
+ 
+ 	// The local address another player on the same LAN can use
+ 	_local = "0.0.0.0:0";
+-	intptr_t t = (intptr_t)socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+-	if(t != MNP_BAD) {
+-		sockaddr_in la {}, me {};
+-		sockaddr_in srv = to_sa(_srv);
+-		socklen_t ll = sizeof(la), ml = sizeof(me);
+-		if(!connect((mnp_socket_t)t, (sockaddr*)&srv, sizeof(srv)) && !getsockname((mnp_socket_t)t, (sockaddr*)&la, &ll) && !getsockname(FD, (sockaddr*)&me, &ml)) {
+-			char ip[INET_ADDRSTRLEN];
+-			inet_ntop(AF_INET, &la.sin_addr, ip, sizeof(ip));
+-			_local = std::string(ip) + ":" + std::to_string(ntohs(me.sin_port));
+-		}
+-		MNP_CLOSE(t);
++	std::string ip;
++	uint16_t mine;
++	if(UdpSocket::LocalIpTowards(_srv.ip, _srv.port, ip) && _sock.LocalPort(mine)) {
++		_local = ip + ":" + std::to_string(ntoh16(mine));
+ 	}
+ 
+ 	char nm[17];
+@@ -263,8 +183,7 @@ void Udp::BuildReg()
+ 
+ void Udp::SendTo(const void* buf, size_t len, const NetAddr& to)
+ {
+-	sockaddr_in a = to_sa(to);
+-	sendto(FD, (const char*)buf, (int)len, 0, (const sockaddr*)&a, sizeof(a));
++	_sock.SendTo(buf, len, to.ip, to.port);
+ }
+ 
+ void Udp::RegisterNow(uint64_t now)
+@@ -311,7 +230,7 @@ void Udp::Tick(uint64_t now)
+ 
+ void Udp::Leave()
+ {
+-	if(!_server || _left || !_open) return;
++	if(!_server || _left || !_sock.IsOpen()) return;
+ 	_left = true;
+ 	std::string m = "NPS1 BYE\t" + _key + "\t" + _room + "\t" + (_host ? "host" : "join");
+ 	SendTo(m.data(), m.size(), _srv);
+@@ -319,7 +238,7 @@ void Udp::Leave()
+ 
+ void Udp::send(const uint8_t* buf, size_t len)
+ {
+-	if(!_open) return;
++	if(!_sock.IsOpen()) return;
+ 	if(_server) {
+ 		SendTo(buf, len, _directOk ? _direct : _srv);
+ 		return;
+@@ -329,13 +248,10 @@ void Udp::send(const uint8_t* buf, size_t len)
+ 
+ int Udp::recv(uint8_t* buf, size_t cap)
+ {
+-	if(!_open) return -1;
+ 	for(;;) {
+-		sockaddr_in sa {};
+-		socklen_t fl = sizeof(sa);
+-		int n = (int)recvfrom(FD, (char*)buf, (int)cap, 0, (sockaddr*)&sa, &fl);
++		NetAddr from;
++		int n = _sock.RecvFrom(buf, cap, from.ip, from.port);
+ 		if(n < 0) return -1;
+-		NetAddr from = from_sa(sa);
+ 		if(_server) {
+ 			bool fromSrv = same_addr(from, _srv);
+ 			if(n >= 5 && !memcmp(buf, "NPS1 ", 5)) {
+diff --git a/Core/Netplay/Mister/MnpUdp.h b/Core/Netplay/Mister/MnpUdp.h
+index 0c22a4a1..dcdcc99b 100644
+--- a/Core/Netplay/Mister/MnpUdp.h
++++ b/Core/Netplay/Mister/MnpUdp.h
+@@ -6,9 +6,10 @@
+ #include <stddef.h>
+ #include <string>
+ #include "Netplay/Mister/MnpSession.h"
++#include "Utilities/UdpSocket.h"
+ 
+-// No socket headers here: on Windows winsock2.h must come before windows.h,
+-// so they stay in MnpUdp.cpp. Addresses are kept in network byte order.
++// Platform sockets are in Utilities/UdpSocket (Core is built without language
++// extensions, where windows.h does not compile). Addresses: network byte order.
+ 
+ namespace netplay {
+ 
+@@ -66,8 +67,7 @@ private:
+ 	void PunchPacket(const char* b, size_t n, const NetAddr& from);
+ 	void SendTo(const void* buf, size_t len, const NetAddr& to);
+ 
+-	intptr_t _fd = -1;
+-	bool _open = false;
++	UdpSocket _sock;
+ 	NetAddr _peer {};
+ 	bool _havePeer = false, _locked = false;
+ 
+diff --git a/Utilities/UdpSocket.cpp b/Utilities/UdpSocket.cpp
+new file mode 100644
+index 00000000..7941213b
+--- /dev/null
++++ b/Utilities/UdpSocket.cpp
+@@ -0,0 +1,146 @@
++#include "pch.h"
++#ifdef _WIN32
++#include <winsock2.h>
++#include <ws2tcpip.h>
++#pragma comment(lib, "ws2_32.lib")
++typedef int socklen_t;
++#define UDP_CLOSE(fd) closesocket((SOCKET)(fd))
++#define UDP_BAD ((intptr_t)INVALID_SOCKET)
++#define UDP_FD(fd) ((SOCKET)(fd))
++#else
++#include <sys/socket.h>
++#include <netinet/in.h>
++#include <arpa/inet.h>
++#include <netdb.h>
++#include <unistd.h>
++#include <fcntl.h>
++#define UDP_CLOSE(fd) ::close((int)(fd))
++#define UDP_BAD ((intptr_t)-1)
++#define UDP_FD(fd) ((int)(fd))
++#endif
++#include <string.h>
++#include <stdio.h>
++#include "Utilities/UdpSocket.h"
++
++bool UdpSocket::Init()
++{
++#ifdef _WIN32
++	static bool done = false;
++	if(!done) {
++		WSADATA w;
++		if(WSAStartup(MAKEWORD(2, 2), &w) != 0) return false;
++		done = true;
++	}
++#endif
++	return true;
++}
++
++bool UdpSocket::Open(uint16_t bindPort)
++{
++	if(!Init()) return false;
++	_fd = (intptr_t)socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
++	if(_fd == UDP_BAD) return false;
++	_open = true;
++	int one = 1;
++	setsockopt(UDP_FD(_fd), SOL_SOCKET, SO_REUSEADDR, (const char*)&one, sizeof(one));
++#ifdef _WIN32
++	u_long nb = 1;
++	ioctlsocket(UDP_FD(_fd), FIONBIO, &nb);
++#else
++	int fl = fcntl(UDP_FD(_fd), F_GETFL, 0);
++	if(fl >= 0) fcntl(UDP_FD(_fd), F_SETFL, fl | O_NONBLOCK);
++#endif
++	sockaddr_in a {};
++	a.sin_family = AF_INET;
++	a.sin_addr.s_addr = htonl(INADDR_ANY);
++	a.sin_port = htons(bindPort);
++	return bind(UDP_FD(_fd), (sockaddr*)&a, sizeof(a)) == 0;
++}
++
++void UdpSocket::Close()
++{
++	if(_open) UDP_CLOSE(_fd);
++	_open = false;
++	_fd = UDP_BAD;
++}
++
++int UdpSocket::RecvFrom(uint8_t* buf, size_t cap, uint32_t& ip, uint16_t& port)
++{
++	if(!_open) return -1;
++	sockaddr_in sa {};
++	socklen_t fl = sizeof(sa);
++	int n = (int)recvfrom(UDP_FD(_fd), (char*)buf, (int)cap, 0, (sockaddr*)&sa, &fl);
++	if(n < 0) return -1;
++	ip = sa.sin_addr.s_addr;
++	port = sa.sin_port;
++	return n;
++}
++
++void UdpSocket::SendTo(const void* buf, size_t len, uint32_t ip, uint16_t port)
++{
++	if(!_open) return;
++	sockaddr_in a {};
++	a.sin_family = AF_INET;
++	a.sin_addr.s_addr = ip;
++	a.sin_port = port;
++	sendto(UDP_FD(_fd), (const char*)buf, (int)len, 0, (const sockaddr*)&a, sizeof(a));
++}
++
++bool UdpSocket::LocalPort(uint16_t& port)
++{
++	sockaddr_in me {};
++	socklen_t ml = sizeof(me);
++	if(!_open || getsockname(UDP_FD(_fd), (sockaddr*)&me, &ml)) return false;
++	port = me.sin_port;
++	return true;
++}
++
++bool UdpSocket::Resolve(const std::string& host, uint16_t hostOrderPort, uint32_t& ip, uint16_t& port)
++{
++	if(!Init()) return false;
++	addrinfo hints {}, *res = nullptr;
++	hints.ai_family = AF_INET;
++	hints.ai_socktype = SOCK_DGRAM;
++	char ps[8];
++	snprintf(ps, sizeof(ps), "%u", hostOrderPort);
++	if(getaddrinfo(host.c_str(), ps, &hints, &res) || !res) return false;
++	sockaddr_in a;
++	memcpy(&a, res->ai_addr, sizeof(a));
++	freeaddrinfo(res);
++	ip = a.sin_addr.s_addr;
++	port = a.sin_port;
++	return true;
++}
++
++bool UdpSocket::ParseIPv4(const std::string& text, uint32_t& ip)
++{
++	in_addr a {};
++	if(inet_pton(AF_INET, text.c_str(), &a) != 1) return false;
++	ip = a.s_addr;
++	return true;
++}
++
++std::string UdpSocket::IpToString(uint32_t ip)
++{
++	in_addr a {};
++	a.s_addr = ip;
++	char b[INET_ADDRSTRLEN] = {};
++	inet_ntop(AF_INET, &a, b, sizeof(b));
++	return b;
++}
++
++bool UdpSocket::LocalIpTowards(uint32_t ip, uint16_t port, std::string& out)
++{
++	if(!Init()) return false;
++	intptr_t t = (intptr_t)socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
++	if(t == UDP_BAD) return false;
++	sockaddr_in to {}, la {};
++	to.sin_family = AF_INET;
++	to.sin_addr.s_addr = ip;
++	to.sin_port = port;
++	socklen_t ll = sizeof(la);
++	bool ok = !connect(UDP_FD(t), (sockaddr*)&to, sizeof(to)) && !getsockname(UDP_FD(t), (sockaddr*)&la, &ll);
++	UDP_CLOSE(t);
++	if(ok) out = IpToString(la.sin_addr.s_addr);
++	return ok;
++}
+diff --git a/Utilities/UdpSocket.h b/Utilities/UdpSocket.h
+new file mode 100644
+index 00000000..d1931f3d
+--- /dev/null
++++ b/Utilities/UdpSocket.h
+@@ -0,0 +1,34 @@
++// UdpSocket.h — a small non-blocking IPv4 UDP socket (Windows and POSIX), for
++// MiSTer netplay (Core/Netplay/Mister). Addresses and ports are kept in network
++// byte order. The platform headers stay in UdpSocket.cpp: Core is built without
++// language extensions, where windows.h does not compile.
++#pragma once
++#include "pch.h"
++#include <stdint.h>
++#include <stddef.h>
++#include <string>
++
++class UdpSocket
++{
++public:
++	~UdpSocket() { Close(); }
++
++	static bool Init();                                             // WSAStartup on Windows
++	bool Open(uint16_t bindPort);                                   // host byte order port; 0 = any
++	void Close();
++	bool IsOpen() const { return _open; }
++
++	int RecvFrom(uint8_t* buf, size_t cap, uint32_t& ip, uint16_t& port);   // length, or -1 when nothing waits
++	void SendTo(const void* buf, size_t len, uint32_t ip, uint16_t port);
++	bool LocalPort(uint16_t& port);                                 // this socket's port (network order)
++
++	static bool Resolve(const std::string& host, uint16_t hostOrderPort, uint32_t& ip, uint16_t& port);
++	static bool ParseIPv4(const std::string& text, uint32_t& ip);
++	static std::string IpToString(uint32_t ip);
++	// The local address the system would use to reach ip:port (the LAN address)
++	static bool LocalIpTowards(uint32_t ip, uint16_t port, std::string& out);
++
++private:
++	intptr_t _fd = -1;
++	bool _open = false;
++};
+diff --git a/Utilities/Utilities.vcxproj b/Utilities/Utilities.vcxproj
+index 825e4394..c1d76ebd 100644
+--- a/Utilities/Utilities.vcxproj
++++ b/Utilities/Utilities.vcxproj
+@@ -254,6 +254,7 @@
+     <ClInclude Include="Socket.h" />
+     <ClInclude Include="pch.h" />
+     <ClInclude Include="Timer.h" />
++    <ClInclude Include="UdpSocket.h" />
+     <ClInclude Include="UTF8Util.h" />
+     <ClInclude Include="Video\AviRecorder.h" />
+     <ClInclude Include="Video\AviWriter.h" />
+@@ -403,6 +404,7 @@
+     </ClCompile>
+     <ClCompile Include="SZReader.cpp" />
+     <ClCompile Include="Timer.cpp" />
++    <ClCompile Include="UdpSocket.cpp" />
+     <ClCompile Include="UPnPPortMapper.cpp" />
+     <ClCompile Include="UTF8Util.cpp" />
+     <ClCompile Include="Video\AviRecorder.cpp" />
+-- 
+2.43.0
+

@@ -1,0 +1,225 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Sun, 06 Dec 2026 22:09:58 +0000
+Subject: [PATCH 36/40] MiSTer netplay: SNES, where sprite evaluation starts
+ and when colour math changes as the MiSTer core's in a session
+
+The core clears OAM's address only at the end of a line it shows, so the
+first line's sprites start where the CPU left it: Contra III's sessions
+ended at a frame where overlapping sprites on line 1 were stacked the other
+way. A CGWSEL or CGADSUB write shows 2 or 3 pixels later than Mesen's own.
+---
+ Core/SNES/SnesPpu.cpp | 65 +++++++++++++++++++++++++++++++++++++------
+ Core/SNES/SnesPpu.h   |  9 +++++-
+ 2 files changed, 64 insertions(+), 10 deletions(-)
+
+diff --git a/Core/SNES/SnesPpu.cpp b/Core/SNES/SnesPpu.cpp
+index 35027cdb..8f3d1d6f 100644
+--- a/Core/SNES/SnesPpu.cpp
++++ b/Core/SNES/SnesPpu.cpp
+@@ -79,6 +79,9 @@ void SnesPpu::PowerOn()
+ 
+ 	_console->InitializeRam(_oamRam, SnesPpu::SpriteRamSize);
+ 
++	_oamEvaluationIndex = 0;
++	_coreOamFromCpu = false;
++	_coreOamCleared = false;
+ 	memset(_spriteIndexes, 0xFF, sizeof(_spriteIndexes));
+ 
+ 	UpdateNmiScanline();
+@@ -457,11 +460,18 @@ bool SnesPpu::ProcessEndOfScanline(uint16_t& hClock)
+ 
+ 			_drawStartX = 0;
+ 			_drawEndX = 0;
++			_forcedMathX = -1;
+ 			_fetchBgStart = 0;
+ 			_fetchBgEnd = 0;
+ 			_fetchSpriteStart = 0;
+ 			_fetchSpriteEnd = 0;
+ 			_spriteEvalStart = 0;
++			//(the core clears OAM's address at the end of every line before the last visible one, but not in force
++			//blank and not with priority rotation)
++			_coreOamCleared = _scanline + 1 < _vblankStartScanline && !_state.ForcedBlank && !_state.EnableOamPriority;
++			if(_coreOamCleared) {
++				_coreOamFromCpu = false;
++			}
+ 			_spriteEvalEnd = 0;
+ 			_spriteFetchingDone = false;
+ 
+@@ -501,6 +511,7 @@ bool SnesPpu::ProcessEndOfScanline(uint16_t& hClock)
+ 			if(!_state.ForcedBlank) {
+ 				//TODO, the timing of this may be slightly off? should happen at H=10 based on anomie's docs
+ 				_state.InternalOamAddress = (_state.OamRamAddress << 1);
++				_coreOamFromCpu = true;
+ 			}
+ 
+ 			SnesConfig& cfg = _settings->GetSnesConfig();
+@@ -632,13 +643,25 @@ void SnesPpu::EvaluateNextLineSprites()
+ {
+ 	if(_spriteEvalStart == 0) {
+ 		_spriteCount = 0;
+-		_oamEvaluationIndex = _state.EnableOamPriority ? ((_state.InternalOamAddress & 0x1FC) >> 2) : 0;
++		if(!MisterPowerOn::CoreTiming) {
++			_oamEvaluationIndex = _state.EnableOamPriority ? ((_state.InternalOamAddress & 0x1FC) >> 2) : 0;
++		} else if(_coreOamCleared) {
++			_oamEvaluationIndex = 0;
++		}
+ 	}
+ 
+ 	if(_state.ForcedBlank) {
+ 		return;
+ 	}
+ 
++	if(MisterPowerOn::CoreTiming && _coreOamFromCpu) {
++		//MiSTer netplay: the core (PPU.vhd, OAM_ADDR) has one address for the CPU and the evaluation, which it clears
++		//only at the end of a line it shows (see ProcessEndOfScanline): the first line's sprites start where the CPU
++		//left it, without priority rotation too (Contra III, after its OAM DMA)
++		_oamEvaluationIndex = (_state.InternalOamAddress & 0x1FC) >> 2;
++		_coreOamFromCpu = false;
++	}
++
+ 	for(int i = _spriteEvalStart; i <= _spriteEvalEnd; i++) {
+ 		if(i & 0x01) {
+ 			//Second cycle: Check if sprite is in range, if so, keep its index
+@@ -894,7 +917,7 @@ void SnesPpu::RenderMode7()
+ 	}
+ }
+ 
+-void SnesPpu::RenderScanline()
++void SnesPpu::RenderScanline(int ahead)
+ {
+ 	int32_t hPos = GetCycle();
+ 
+@@ -906,6 +929,9 @@ void SnesPpu::RenderScanline()
+ 		_spriteEvalStart = _spriteEvalEnd + 1;
+ 	}
+ 
++	//MiSTer netplay: a write the core's pixels show later (CoreTiming) draws the pixels before it first
++	hPos += ahead;
++
+ 	if(!_skipRender && (hPos <= 263 || _fetchBgEnd < 263)) {
+ 		//Fetch tilemap and tile CHR data, as needed, between H=0 and H=263
+ 		_fetchBgEnd = std::min(hPos, 263);
+@@ -916,7 +942,7 @@ void SnesPpu::RenderScanline()
+ 	}
+ 
+ 	//Render the scanline
+-	if(!_skipRender && _drawStartX <= 255 && hPos > 22 && _scanline > 0) {
++	if(!_skipRender && _drawStartX <= 255 && (hPos > 22 || (hPos == 22 && ahead)) && _scanline > 0) {
+ 		_drawEndX = std::min(hPos - 22, 255);
+ 
+ 		if(_state.ForcedBlank) {
+@@ -1367,13 +1393,13 @@ void SnesPpu::ApplyColorMathToPixel(uint16_t& pixelA, uint16_t pixelB, int x, bo
+ 		case ColorWindowMode::Always: pixelA = 0; break;
+ 	}
+ 
+-	if(!(_mainScreenFlags[x] & PixelFlags::AllowColorMath)) {
++	if(x == _forcedMathX) {
++		//MiSTer netplay: the pixel a CGWSEL or CGADSUB write forces colour math on (see Write)
++	} else if(!(_mainScreenFlags[x] & PixelFlags::AllowColorMath)) {
+ 		//Color math doesn't apply to this pixel
+ 		return;
+-	}
+-
+-	//Prevent color math as needed based on mode
+-	switch(_state.ColorMathPreventMode) {
++	} else switch(_state.ColorMathPreventMode) {
++		//Prevent color math as needed based on mode
+ 		default:
+ 		case ColorWindowMode::Never: break;
+ 
+@@ -1713,6 +1739,15 @@ void SnesPpu::LatchLocationValues()
+ void SnesPpu::UpdateOamAddress()
+ {
+ 	_state.InternalOamAddress = (_state.OamRamAddress << 1);
++	CoreOamAddressMoved();
++}
++
++void SnesPpu::CoreOamAddressMoved()
++{
++	if(_state.ForcedBlank || _scanline >= _vblankStartScanline || GetCycle() > 255) {
++		//(the core leaves its address alone while it evaluates sprites)
++		_coreOamFromCpu = true;
++	}
+ }
+ 
+ uint16_t SnesPpu::GetOamAddress()
+@@ -1790,6 +1825,7 @@ uint8_t SnesPpu::Read(uint16_t addr)
+ 			}
+ 
+ 			_state.InternalOamAddress = (_state.InternalOamAddress + 1) & 0x3FF;
++			CoreOamAddressMoved();
+ 			_state.Ppu1OpenBus = value;
+ 			return value;
+ 		}
+@@ -1922,7 +1958,17 @@ uint8_t SnesPpu::Read(uint16_t addr)
+ void SnesPpu::Write(uint32_t addr, uint8_t value)
+ {
+ 	if(_scanline < _vblankStartScanline) {
+-		RenderScanline();
++		if(MisterPowerOn::CoreTiming && (addr == 0x2130 || addr == 0x2131)) {
++			//MiSTer netplay: the MiSTer core's colour math (PPU.vhd) shows a CGWSEL or CGADSUB write 2 pixels later
++			//than Mesen, 3 for a write in the second half of a dot (all measured against the core's simulation);
++			//the first new pixel gets colour math whatever the layer and the window say (MATH_RESET)
++			int lag = (_memoryManager->GetHClock() & 2) ? 3 : 2;
++			RenderScanline(lag);
++			int x = GetCycle() + lag - 22 + 1;
++			_forcedMathX = (x >= 0 && x <= 255) ? x : -1;
++		} else {
++			RenderScanline();
++		}
+ 	}
+ 
+ 	switch(addr) {
+@@ -1985,6 +2031,7 @@ void SnesPpu::Write(uint32_t addr, uint8_t value)
+ 				_oamRam[address] = value;
+ 			}
+ 			_state.InternalOamAddress = (_state.InternalOamAddress + 1) & 0x3FF;
++			CoreOamAddressMoved();
+ 			break;
+ 		}
+ 
+diff --git a/Core/SNES/SnesPpu.h b/Core/SNES/SnesPpu.h
+index 827843b4..041afcc6 100644
+--- a/Core/SNES/SnesPpu.h
++++ b/Core/SNES/SnesPpu.h
+@@ -43,6 +43,10 @@ private:
+ 	uint16_t _fetchSpriteStart = 0;
+ 	uint16_t _fetchSpriteEnd = 0;
+ 	uint16_t _spriteEvalStart = 0;
++	//MiSTer netplay (CoreTiming), see EvaluateNextLineSprites: the CPU has set or moved OAM's address since the
++	//evaluation last used it; the core cleared it at the end of the line before
++	bool _coreOamFromCpu = false;
++	bool _coreOamCleared = false;
+ 	uint16_t _spriteEvalEnd = 0;
+ 	bool _spriteFetchingDone = false;
+ 	uint8_t _spriteIndexes[32] = {};
+@@ -66,6 +70,8 @@ private:
+ 	SnesPpuState _state;
+ 
+ 	uint16_t _drawStartX = 0;
++	//MiSTer netplay (CoreTiming): the pixel a CGWSEL or CGADSUB write forces colour math on (-1: none)
++	int16_t _forcedMathX = -1;
+ 	uint16_t _drawEndX = 0;
+ 
+ 	uint16_t* _vram = nullptr;
+@@ -213,6 +219,7 @@ private:
+ 	void FetchSpriteTile(bool secondCycle);
+ 
+ 	void UpdateOamAddress();
++	void CoreOamAddressMoved();
+ 	uint16_t GetOamAddress();
+ 
+ 	void RandomizeState();
+@@ -229,7 +236,7 @@ public:
+ 	void PowerOn();
+ 	void Reset();
+ 
+-	void RenderScanline();
++	void RenderScanline(int ahead = 0);
+ 
+ 	uint32_t GetFrameCount();
+ 	uint16_t GetRealScanline();
+-- 
+2.43.0
+

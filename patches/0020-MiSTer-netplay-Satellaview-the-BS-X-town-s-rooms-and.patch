@@ -1,0 +1,932 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Sat, 05 Dec 2026 00:01:03 +0000
+Subject: [PATCH 20/40] MiSTer netplay: Satellaview, the BS-X town's rooms and
+ games start netplay (the server's room index, as the MiSTer's Main)
+
+The broadcast's room index (logical channel $FFFF, "LCI id core md5 game"
+per line) is read as Main reads it. When the BIOS tunes stream 1 to the
+channel of a line ("download" on it in a building's list), Mesen plays it:
+a server game (id "game", NES or SNES) is fetched by its md5 as the netplay
+window fetches games, loaded in place of the BS-X and hosted through the
+server; a room is joined the same way. Another core's room or game shows an
+OSD message (only a MiSTer plays it); a program of the broadcast list
+("play") is left alone. Before, those lines ended in the BIOS's Error 22.
+
+The Core tells the UI with a new notification (MisterBsxRoomPicked); the
+main window and the headless test runner play it. The netplay window's
+finding of a game by md5 moved to UI/Utilities/MisterNetplayGames.cs, so
+both use the same code.
+---
+ Core/Netplay/Mister/MisterBsx.cpp             |  51 ++++-
+ Core/Netplay/Mister/MisterBsx.h               |  25 ++-
+ Core/Netplay/Mister/MnpBsxNet.cpp             |  67 ++++++
+ Core/Netplay/Mister/MnpBsxNet.h               |  26 +++
+ .../Shared/Interfaces/INotificationListener.h |   1 +
+ UI/Interop/MisterNetplayApi.cs                |  13 ++
+ UI/Interop/NotificationListener.cs            |   3 +-
+ UI/Utilities/MisterBsxRooms.cs                |  88 ++++++++
+ UI/Utilities/MisterNetplayGames.cs            | 190 ++++++++++++++++++
+ UI/Utilities/TestRunner.cs                    |  10 +
+ UI/Windows/MainWindow.axaml.cs                |   7 +
+ UI/Windows/MisterNetplayWindow.axaml.cs       | 167 ++-------------
+ 12 files changed, 497 insertions(+), 151 deletions(-)
+ create mode 100644 UI/Utilities/MisterBsxRooms.cs
+ create mode 100644 UI/Utilities/MisterNetplayGames.cs
+
+diff --git a/Core/Netplay/Mister/MisterBsx.cpp b/Core/Netplay/Mister/MisterBsx.cpp
+index eb39fc75..04830733 100644
+--- a/Core/Netplay/Mister/MisterBsx.cpp
++++ b/Core/Netplay/Mister/MisterBsx.cpp
+@@ -4,6 +4,7 @@
+ #include "Netplay/Mister/MnpBsxSave.h"
+ #include "Shared/Emulator.h"
+ #include "Shared/MessageManager.h"
++#include "Shared/NotificationManager.h"
+ #include "SNES/SnesConsole.h"
+ #include "SNES/BaseCartridge.h"
+ #include "Utilities/HttpClient.h"
+@@ -14,6 +15,9 @@ static std::mutex _bsxLock;
+ static std::string _bsxServer, _bsxKey, _bsxName;
+ static std::shared_ptr<MnpBsxNet> _bsxNet;
+ static std::string _bsxNetFor;   // the server, key and name _bsxNet was made with
++static std::string _bsxFromServer, _bsxFromKey, _bsxFromName;   // the same, for a room picked (the room ids are that server's)
++static Emulator* _bsxEmu = nullptr;   // the BS-X game's: its UI plays a room picked
++static uint16_t _bsxTuned = 0;        // stream 1's channel at its last tune (the matchmaker)
+ 
+ static std::shared_ptr<MnpBsxNet> BsxNet()
+ {
+@@ -54,6 +58,8 @@ void MisterBsx::GameLoaded(Emulator* emu)
+ 	bool started = false;
+ 	{
+ 		std::lock_guard<std::mutex> g(_bsxLock);
++		_bsxEmu = emu;
++		_bsxTuned = 0;
+ 		std::string host;
+ 		uint16_t port = 0;
+ 		bool server = HttpClient::SplitHostPort(_bsxServer, &host, &port);
+@@ -64,6 +70,9 @@ void MisterBsx::GameLoaded(Emulator* emu)
+ 		_bsxNetFor = want;
+ 		if(!want.empty()) {
+ 			_bsxNet = std::make_shared<MnpBsxNet>(host, port, _bsxKey, _bsxName);
++			_bsxFromServer = host + ":" + std::to_string(port);
++			_bsxFromKey = _bsxKey;
++			_bsxFromName = _bsxName;
+ 			started = true;
+ 		}
+ 	}
+@@ -96,8 +105,46 @@ bool MisterBsx::File(uint16_t channel, int index, std::vector<uint8_t>& out)
+ 	return false;
+ }
+ 
++// The matchmaker (Main's bsx.cpp matchmaker()): stream 1 tuned to the channel
++// of a list line in the server's room index, which has no file ("download"
++// on a game or a room). Looked at when stream 1's channel changes, as Main
++// does: in the town the BIOS tunes the town status ($0123) every few frames
++// and a line's channel once when it is picked, so each pick counts once.
++static void Matchmaker(MnpBsxNet& net, uint16_t channel)
++{
++	std::string server, key, name;
++	Emulator* emu;
++	{
++		std::lock_guard<std::mutex> g(_bsxLock);
++		if(channel == _bsxTuned) return;
++		_bsxTuned = channel;
++		server = _bsxFromServer;
++		key = _bsxFromKey;
++		name = _bsxFromName;
++		emu = _bsxEmu;
++	}
++	std::vector<uint8_t> index;
++	if(!channel || !emu || !net.File(MNP_BSX_LCI_ROOMS, 0, index)) return;
++	MnpBsxRooms rooms = MnpBsxRoomIndex(std::string(index.begin(), index.end()));
++	auto it = rooms.find(channel);
++	if(it == rooms.end()) return;
++	const MnpBsxRoom& r = it->second;
++	MnpBsxPick pick = MnpBsxPickOf(r);
++	if(pick == MnpBsxPick::Nothing) return;
++	if(pick == MnpBsxPick::Elsewhere) {
++		// (the BIOS waits for the line's file and gives up with its error, as on a MiSTer without that core)
++		MessageManager::DisplayMessage("Satellaview", r.id == "game" ? "That game is a " + r.core + " game: host it from a MiSTer." : "That room is a " + r.core + " game: join it from a MiSTer.");
++		return;
++	}
++	std::string room = pick == MnpBsxPick::Join ? r.id : "";
++	MisterBsxRoomPickedMessage msg = { server.c_str(), key.c_str(), name.c_str(), room.c_str(), r.core.c_str(), r.md5.c_str(), r.game.c_str() };
++	emu->GetNotificationManager()->SendNotification(ConsoleNotificationType::MisterBsxRoomPicked, &msg);
++}
++
+ void MisterBsx::Tuned(int stream, uint16_t channel)
+ {
+-	if(stream != 1 || !MnpBsxNet::VoteChannel(channel)) return;
+-	if(std::shared_ptr<MnpBsxNet> net = BsxNet()) net->Vote(channel);
++	std::shared_ptr<MnpBsxNet> net = BsxNet();
++	if(!net) return;
++	if(stream == 1 && MnpBsxNet::VoteChannel(channel)) net->Vote(channel);
++	if(stream == 0) Matchmaker(*net, channel);
+ }
+diff --git a/Core/Netplay/Mister/MisterBsx.h b/Core/Netplay/Mister/MisterBsx.h
+index 068d110d..58eea769 100644
+--- a/Core/Netplay/Mister/MisterBsx.h
++++ b/Core/Netplay/Mister/MisterBsx.h
+@@ -5,7 +5,10 @@
+ // server, key and name (SetServer); while a BS-X game runs (Mesen's BS-X
+ // cart) and a server is set, BsxStream takes its channels' files from
+ // MnpBsxNet instead of the Satellaview folder, and stream 2 tuned to an
+-// answer channel ($2000-$2FFF) sends the answer.
++// answer channel ($2000-$2FFF) sends the answer. Stream 1 tuned to a list
++// line of the server's room index (the matchmaker, as Main's) hosts the
++// server's NES or SNES game or joins the room: the UI does that
++// (MisterBsxRoomPicked).
+ #pragma once
+ #include <cstdint>
+ #include <string>
+@@ -13,6 +16,23 @@
+ 
+ class Emulator;
+ 
++// ConsoleNotificationType::MisterBsxRoomPicked's parameter, valid during the
++// notification only: a line of the town's lists picked that stands for an
++// NES or SNES game or room. The UI gets the game by its md5 as the MiSTer
++// netplay window does (the loaded game, the server's copy, a recent game,
++// the game folder), loads it in place of the BS-X and hosts it through the
++// server, or joins the room.
++struct MisterBsxRoomPickedMessage
++{
++	const char* Server;   // the netplay server the broadcast comes from ("host:port"), its key and the player's name
++	const char* Key;
++	const char* Name;
++	const char* Room;     // the room to join; "" to host the server's game
++	const char* Core;     // "NES" or "SNES"
++	const char* Md5;      // the game's md5 (32 hex digits)
++	const char* Game;     // the game's file name in the index (spaces as _)
++};
++
+ class MisterBsx
+ {
+ public:
+@@ -24,6 +44,7 @@ public:
+ 	// server has none (yet); a program's fast channel is fetched for next time
+ 	static bool File(uint16_t channel, int index, std::vector<uint8_t>& out);
+ 	// stream 0 or 1 tuned to channel (its high byte written, as the MiSTer's
+-	// core counts a tune): stream 1 on an answer channel sends it
++	// core counts a tune): stream 1 on an answer channel sends it, stream 0
++	// on a line of the room index plays that game or room
+ 	static void Tuned(int stream, uint16_t channel);
+ };
+diff --git a/Core/Netplay/Mister/MnpBsxNet.cpp b/Core/Netplay/Mister/MnpBsxNet.cpp
+index 0c1892c5..c81fefb6 100644
+--- a/Core/Netplay/Mister/MnpBsxNet.cpp
++++ b/Core/Netplay/Mister/MnpBsxNet.cpp
+@@ -1,6 +1,9 @@
+ #include "pch.h"
+ #include "Netplay/Mister/MnpBsxNet.h"
+ #include "Utilities/HttpClient.h"
++#include <cctype>
++#include <cstdlib>
++#include <sstream>
+ #include <string.h>
+ 
+ static uint32_t BsxLe32(const uint8_t* p) { return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
+@@ -30,6 +33,70 @@ bool MnpBsxParse(const std::string& body, uint32_t* version, MnpBsxFiles* out)
+ 	return true;
+ }
+ 
++// one whitespace-separated field of at most max characters (Main's sscanf
++// "%Ns" cuts a longer one; here its line is skipped)
++static bool BsxField(std::istringstream& in, size_t max, std::string& out)
++{
++	return (in >> out) && out.size() <= max;
++}
++
++static bool BsxAlnum(const std::string& s)
++{
++	for(char c : s) {
++		if(!isalnum((unsigned char)c)) return false;
++	}
++	return true;
++}
++
++static bool BsxMd5(const std::string& s)
++{
++	if(s.size() != 32) return false;
++	for(char c : s) {
++		if(!isxdigit((unsigned char)c)) return false;
++	}
++	return true;
++}
++
++MnpBsxRooms MnpBsxRoomIndex(const std::string& text)
++{
++	MnpBsxRooms out;
++	size_t pos = 0;
++	while(pos < text.size() && out.size() < 255) {
++		size_t end = text.find('\n', pos);
++		if(end == std::string::npos) end = text.size();
++		std::string line = text.substr(pos, end - pos);
++		pos = end + 1;
++		if(line.size() > 400) continue;
++		std::istringstream in(line);
++		std::string lci, id, core, md5, game;
++		if(!BsxField(in, 7, lci) || !BsxField(in, 39, id) || !BsxField(in, 15, core) || !BsxField(in, 39, md5) || !BsxField(in, 255, game)) continue;
++		char* e = nullptr;
++		unsigned long ch = strtoul(lci.c_str(), &e, 16);
++		if(*e || !ch || ch > 0x3FFF) continue;
++		if(!BsxMd5(md5) || !BsxAlnum(id) || !BsxAlnum(core)) continue;
++		if(game.find('/') != std::string::npos || game == "..") continue;   // (Main makes a folder of it)
++		out[(uint16_t)ch] = MnpBsxRoom { id, core, md5, game };
++	}
++	return out;
++}
++
++static bool BsxCoreIs(const std::string& core, const char* name)
++{
++	size_t n = strlen(name);
++	if(core.size() != n) return false;
++	for(size_t i = 0; i < n; i++) {
++		if(toupper((unsigned char)core[i]) != name[i]) return false;
++	}
++	return true;
++}
++
++MnpBsxPick MnpBsxPickOf(const MnpBsxRoom& room)
++{
++	if(room.id == "play") return MnpBsxPick::Nothing;
++	if(!BsxCoreIs(room.core, "NES") && !BsxCoreIs(room.core, "SNES")) return MnpBsxPick::Elsewhere;
++	return room.id == "game" ? MnpBsxPick::Host : MnpBsxPick::Join;
++}
++
+ MnpBsxNet::MnpBsxNet(const std::string& host, uint16_t port, const std::string& key, const std::string& name, unsigned intervalMs)
+ 	: _host(host), _key(key.empty() ? "-" : key), _name(name), _port(port), _intervalMs(intervalMs)
+ {
+diff --git a/Core/Netplay/Mister/MnpBsxNet.h b/Core/Netplay/Mister/MnpBsxNet.h
+index 9439da1e..1a895a78 100644
+--- a/Core/Netplay/Mister/MnpBsxNet.h
++++ b/Core/Netplay/Mister/MnpBsxNet.h
+@@ -28,6 +28,32 @@ typedef std::map<uint32_t, std::vector<uint8_t>> MnpBsxFiles;   // key: lci << 1
+ bool MnpBsxParse(const std::string& body, uint32_t* version, MnpBsxFiles* files);
+ inline uint32_t MnpBsxKey(uint16_t lci, int n) { return (uint32_t)lci << 16 | (uint16_t)n; }
+ 
++// The matchmaker's room index (Main's bsx_net.h, the MiSTer project's SPEC
++// 16.5): the broadcast's file on logical channel 0xFFFF, above the 14 bits
++// the BIOS tunes, so only we read it. One line per line of a building's list
++// that stands for a game or a room: "LCI id core md5 game" (LCI in hex, the
++// game's spaces as _). Picking that line in the BIOS ("download") tunes
++// channel LCI, which has no file. The id is "game" (a server game: host it),
++// "play" (a program of the broadcast list) or the id of a room someone waits
++// in (join it).
++constexpr uint16_t MNP_BSX_LCI_ROOMS = 0xFFFF;
++struct MnpBsxRoom
++{
++	std::string id, core, md5, game;
++};
++typedef std::map<uint16_t, MnpBsxRoom> MnpBsxRooms;
++// Lines that do not fit (hex LCI 1-3FFF, an id of letters and digits, a core
++// name, 32 hex digits, a game name) are skipped, as Main skips them; so is a
++// line with a field longer than Main's sscanf widths (Main cuts the field).
++MnpBsxRooms MnpBsxRoomIndex(const std::string& text);
++
++// What picking an index line does in Mesen, which plays NES and SNES:
++// Nothing for a program ("play": its line has a file of its own, and Mesen
++// runs no programs of the broadcast list), Host a server game, Join a room,
++// Elsewhere for another core's game or room (only a MiSTer plays those).
++enum class MnpBsxPick { Nothing, Host, Join, Elsewhere };
++MnpBsxPick MnpBsxPickOf(const MnpBsxRoom& room);
++
+ class MnpBsxNet
+ {
+ public:
+diff --git a/Core/Shared/Interfaces/INotificationListener.h b/Core/Shared/Interfaces/INotificationListener.h
+index 32afc363..7a6284a5 100644
+--- a/Core/Shared/Interfaces/INotificationListener.h
++++ b/Core/Shared/Interfaces/INotificationListener.h
+@@ -30,6 +30,7 @@ enum class ConsoleNotificationType
+ 	RefreshSoftwareRenderer,
+ 	AfterInitConsole,
+ 	NetplayStopped,
++	MisterBsxRoomPicked,   //MiSTer netplay: a room or game picked in the BS-X town (MisterBsxRoomPickedMessage)
+ };
+ 
+ struct GameLoadedEventParams
+diff --git a/UI/Interop/MisterNetplayApi.cs b/UI/Interop/MisterNetplayApi.cs
+index f6c299a5..1b86913c 100644
+--- a/UI/Interop/MisterNetplayApi.cs
++++ b/UI/Interop/MisterNetplayApi.cs
+@@ -60,4 +60,17 @@ namespace Mesen.Interop
+ 			return Encoding.UTF8.GetString(buf, 0, n < 0 ? buf.Length : n);
+ 		}
+ 	}
++
++	// ConsoleNotificationType.MisterBsxRoomPicked's parameter (Core/Netplay/Mister/MisterBsx.h):
++	// UTF-8 strings that live only during the notification (MisterBsxRoomPick reads them at once)
++	public struct MisterBsxRoomPickedMessage
++	{
++		public IntPtr Server;
++		public IntPtr Key;
++		public IntPtr Name;
++		public IntPtr Room;
++		public IntPtr Core;
++		public IntPtr Md5;
++		public IntPtr Game;
++	}
+ }
+diff --git a/UI/Interop/NotificationListener.cs b/UI/Interop/NotificationListener.cs
+index 9afbedcb..fab93c9e 100644
+--- a/UI/Interop/NotificationListener.cs
++++ b/UI/Interop/NotificationListener.cs
+@@ -87,7 +87,8 @@ namespace Mesen.Interop
+ 		RequestConfigChange,
+ 		RefreshSoftwareRenderer,
+ 		AfterInitConsole,
+-		NetplayStopped
++		NetplayStopped,
++		MisterBsxRoomPicked //MiSTer netplay: a room or game picked in the BS-X town (MisterBsxRoomPickedMessage)
+ 	}
+ 
+ 	public struct GameLoadedEventParams
+diff --git a/UI/Utilities/MisterBsxRooms.cs b/UI/Utilities/MisterBsxRooms.cs
+new file mode 100644
+index 00000000..0e04d902
+--- /dev/null
++++ b/UI/Utilities/MisterBsxRooms.cs
+@@ -0,0 +1,88 @@
++using Avalonia.Controls;
++using Mesen.Config;
++using Mesen.Interop;
++using System;
++using System.Collections.Generic;
++using System.IO;
++using System.Runtime.InteropServices;
++using System.Threading;
++using System.Threading.Tasks;
++
++namespace Mesen.Utilities
++{
++	// A line of the BS-X town's lists picked that stands for an NES or SNES game
++	// or room (Core/Netplay/Mister/MisterBsx, the server's room index): the
++	// server the town came from, the room to join ("" to host the server's
++	// game), the game's system, md5 and file name (spaces as _).
++	public record MisterBsxRoomPick(string Server, string Key, string Name, string Room, string Core, string Md5, string Game)
++	{
++		public bool Join => Room.Length > 0;
++
++		// The notification's MisterBsxRoomPickedMessage, read at once: its strings live only during the notification
++		public static MisterBsxRoomPick FromNotification(IntPtr parameter)
++		{
++			MisterBsxRoomPickedMessage m = Marshal.PtrToStructure<MisterBsxRoomPickedMessage>(parameter);
++			static string Text(IntPtr p) => Marshal.PtrToStringUTF8(p) ?? "";
++			return new(Text(m.Server), Text(m.Key), Text(m.Name), Text(m.Room), Text(m.Core), Text(m.Md5), Text(m.Game));
++		}
++	}
++
++	// A room or game picked in the BS-X town, played as on a MiSTer: the game
++	// is found by its md5 as the MiSTer netplay window finds it
++	// (MisterNetplayGames: the loaded game, the server's copy, a recent game,
++	// the game folder, or a file the player picks), loaded in place of the
++	// BS-X, then hosted through the server (a server game: others join from
++	// the rooms list) or the room joined. The steps show on the OSD.
++	public static class MisterBsxRooms
++	{
++		private static int _playing = 0;   // 1 while a pick is played: another pick meanwhile is left alone
++
++		// owner: the file picker's window when the game is nowhere to be found
++		// (null headless: nobody is asked, the pick fails with a message)
++		public static async Task Play(MisterBsxRoomPick pick, Window? owner)
++		{
++			if(Interlocked.Exchange(ref _playing, 1) == 1) return;
++			try {
++				if(MisterNetplayApi.MisterNetplayIsActive()) {
++					Show("Stop netplay first (Net Play > MiSTer netplay).");
++					return;
++				}
++				string name = GameName(pick.Game);
++				Show(pick.Join ? $"Joining the room with {name}..." : $"Hosting {name}...");
++				Dictionary<string, ServerGame> serverGames = await MisterNetplayGames.ServerGames(pick.Server, pick.Key);
++				Func<string, Task<string?>>? pickFile = owner == null ? null : prompt => PickFile(prompt, owner);
++				GameLoad load = await MisterNetplayGames.LoadGame(pick.Md5, name, pick.Server, pick.Key, serverGames, Show, pickFile);
++				if(!load.Ok) {
++					Show(load.Error.Length > 0 ? load.Error : $"No netplay: {name} was not picked.");
++					return;
++				}
++				MisterNetplayConfig cfg = ConfigManager.Config.MisterNetplay;
++				bool started = MisterNetplayApi.MisterNetplayStart(!pick.Join, "", cfg.Port, pick.Server, pick.Key, pick.Name, cfg.Direct, pick.Room, (byte)Math.Clamp(cfg.Delay, 2, 15));
++				if(started && !pick.Join) Show("You host it: others join from the rooms list.");   // (a start refused says why itself)
++			} catch(Exception ex) {
++				Show("No netplay: " + ex.Message);
++			} finally {
++				Volatile.Write(ref _playing, 0);
++			}
++		}
++
++		// the index's game for messages: spaces again, no game file's extension
++		private static string GameName(string game)
++		{
++			string name = game.Replace('_', ' ');
++			return MisterNetplayGames.IsGameFile(name) ? Path.GetFileNameWithoutExtension(name) : name;
++		}
++
++		private static async Task<string?> PickFile(string prompt, Window owner)
++		{
++			Show(prompt);
++			string folder = ConfigManager.Config.MisterNetplay.GameFolder.Trim();
++			return await FileDialogHelper.OpenFile(folder.Length > 0 ? folder : null, owner, MisterNetplayGames.GameExts);
++		}
++
++		private static void Show(string text)
++		{
++			if(text.Length > 0) EmuApi.DisplayMessage("Satellaview", text);
++		}
++	}
++}
+diff --git a/UI/Utilities/MisterNetplayGames.cs b/UI/Utilities/MisterNetplayGames.cs
+new file mode 100644
+index 00000000..bb6e8fed
+--- /dev/null
++++ b/UI/Utilities/MisterNetplayGames.cs
+@@ -0,0 +1,190 @@
++using Mesen.Config;
++using Mesen.Interop;
++using System;
++using System.Collections.Generic;
++using System.IO;
++using System.Linq;
++using System.Net.Http;
++using System.Security.Cryptography;
++using System.Threading.Tasks;
++
++namespace Mesen.Utilities
++{
++	// A game on the netplay-server: its file name there and its system
++	public record ServerGame(string File, string Core);
++
++	// Making a game the loaded one: Ok, or the Error to show ("" when the player picked no file)
++	public record GameLoad(bool Ok, string Error);
++
++	// MiSTer netplay games by md5, for the MiSTer netplay window and the BS-X
++	// town's lists (MisterBsxRooms): the loaded game, the server's copy, a
++	// recent game or the game folder, or a file the player picks; always
++	// checked by md5, since both sides must run the same file.
++	public static class MisterNetplayGames
++	{
++		public static readonly HttpClient Http = new HttpClient() { Timeout = TimeSpan.FromSeconds(5) };
++		private static readonly Dictionary<string, (long size, DateTime time, string md5)> _md5Cache = new();
++
++		// the systems Mesen plays with a MiSTer, their game files (SNES up to 16 MB, as the server reads)
++		public static readonly string[] Cores = { "NES", "SNES" };
++		public static readonly string[] GameExts = { FileDialogHelper.NesExt, "sfc", "smc" };
++		private const long MaxGame = 16 * 1024 * 1024;
++		public static bool IsGameFile(string path) => GameExts.Any(e => path.EndsWith("." + e, StringComparison.OrdinalIgnoreCase));
++
++		private static MisterNetplayConfig Cfg => ConfigManager.Config.MisterNetplay;
++
++		// the server "host[:port]" (port 7845 when none) as a URL; "" when none
++		public static string ServerUrl(string server)
++		{
++			string s = server.Trim();
++			if(s.Length == 0) return "";
++			if(!s.Contains(':')) s += ":7845";
++			return "http://" + s;
++		}
++
++		public static string KeyArg(string key) => "key=" + Uri.EscapeDataString(key.Trim().Length > 0 ? key.Trim() : "-");
++
++		// The server's games of the systems Mesen plays: md5 -> file (none of a
++		// system when the server does not answer for it)
++		public static async Task<Dictionary<string, ServerGame>> ServerGames(string server, string key)
++		{
++			Dictionary<string, ServerGame> games = new();
++			string url = ServerUrl(server);
++			if(url.Length == 0) return games;
++			foreach(string core in Cores) {
++				string roms = "";
++				try { roms = await Http.GetStringAsync($"{url}/roms?{KeyArg(key)}&core={core}"); } catch { }
++				foreach(string line in roms.Split('\n')) {
++					string[] f = line.Trim('\r').Split(' ', 3);   // md5 size name
++					if(f.Length == 3 && f[0].Length == 32) games[f[0]] = new ServerGame(f[2], core);
++				}
++			}
++			return games;
++		}
++
++		// Makes the game with this md5 the loaded one: already loaded, the
++		// server's copy (serverGames, from that server), a recent game or the
++		// game folder, or a file the player picks. busy shows what it is doing
++		// ("" when it waits for the player); pickFile shows its prompt and
++		// returns the file picked (null: none), or is null where nobody can
++		// pick (headless).
++		public static async Task<GameLoad> LoadGame(string md5, string name, string server, string key, Dictionary<string, ServerGame> serverGames, Action<string> busy, Func<string, Task<string?>>? pickFile)
++		{
++			if(MisterNetplayApi.GetRomMd5() == md5) return new GameLoad(true, "");
++
++			string? path = null;
++			try {
++				if(serverGames.TryGetValue(md5, out ServerGame? sg)) {
++					busy($"Downloading {name}...");
++					path = await Download(server, key, sg, md5);
++				} else {
++					busy($"Looking for {name}...");
++					List<string> folders = new();
++					if(Cfg.GameFolder.Trim().Length > 0) folders.Add(Cfg.GameFolder.Trim());
++					List<string> recent = ConfigManager.Config.RecentFiles.Items.Where(i => !i.RomFile.Compressed).Select(i => i.RomFile.Path).ToList();
++					path = await Task.Run(() => FindLocal(md5, name, recent, folders));
++				}
++			} catch(Exception ex) {
++				return new GameLoad(false, $"Could not get {name}: {ex.Message}");
++			}
++
++			if(path == null) {
++				if(pickFile == null) return new GameLoad(false, $"{name} is not on the server, in the game folder or in the recent games.");
++				busy("");
++				path = await pickFile($"Pick your copy of {name} (it must be the same file as the host's).");
++				if(path == null) return new GameLoad(false, "");
++				if(Md5OfFile(path) != md5) {
++					return new GameLoad(false, $"That file is a different version of {name} (not the same file as the host's).");
++				}
++			}
++			busy($"Loading {name}...");
++			return await LoadFile(path, md5);
++		}
++
++		// Loads the file (md5: checked to be that game, null: any NES or SNES game)
++		public static async Task<GameLoad> LoadFile(string path, string? md5)
++		{
++			bool loaded = await Task.Run(() => EmuApi.LoadRom(path, null));
++			for(int i = 0; loaded && i < 30 && MisterNetplayApi.GetRomMd5().Length != 32; i++) await Task.Delay(100);
++			string now = MisterNetplayApi.GetRomMd5();
++			if(!loaded || now.Length != 32 || (md5 != null && now != md5)) {
++				return new GameLoad(false, "Could not load " + Path.GetFileName(path) + " (only NES and SNES games).");
++			}
++			ConfigManager.Config.RecentFiles.AddRecentFile(path, null);
++			return new GameLoad(true, "");
++		}
++
++		private static string? FindLocal(string md5, string name, List<string> recentFiles, List<string> folders)
++		{
++			List<string> candidates = new();
++			candidates.AddRange(recentFiles.Where(IsGameFile));
++			foreach(string dir in recentFiles.Select(f => Path.GetDirectoryName(f) ?? "").Where(d => d.Length > 0).Distinct()) {
++				candidates.AddRange(SafeFiles(dir, false));
++			}
++			foreach(string dir in folders) candidates.AddRange(SafeFiles(dir, true));
++
++			// files named like the game first: usually the right one, without hashing everything
++			string key = new string(name.ToLowerInvariant().Where(char.IsLetterOrDigit).ToArray());
++			IEnumerable<string> ordered = candidates.Distinct()
++				.OrderBy(f => new string(Path.GetFileNameWithoutExtension(f).ToLowerInvariant().Where(char.IsLetterOrDigit).ToArray()).Contains(key) ? 0 : 1);
++			foreach(string f in ordered) {
++				if(Md5OfFile(f) == md5) return f;
++			}
++			return null;
++		}
++
++		private static IEnumerable<string> SafeFiles(string dir, bool recursive)
++		{
++			try {
++				if(!Directory.Exists(dir)) return Array.Empty<string>();
++				EnumerationOptions o = new() { RecurseSubdirectories = recursive, MaxRecursionDepth = 5, IgnoreInaccessible = true, MatchCasing = MatchCasing.CaseInsensitive };
++				return Directory.EnumerateFiles(dir, "*", o).Where(IsGameFile).Take(20000).ToList();
++			} catch {
++				return Array.Empty<string>();
++			}
++		}
++
++		public static string Md5OfFile(string path)
++		{
++			try {
++				FileInfo fi = new(path);
++				if(!fi.Exists || fi.Length > MaxGame) return "";
++				lock(_md5Cache) {
++					if(_md5Cache.TryGetValue(path, out var c) && c.size == fi.Length && c.time == fi.LastWriteTimeUtc) return c.md5;
++				}
++				string md5 = Md5Hex(File.ReadAllBytes(path));
++				lock(_md5Cache) {
++					_md5Cache[path] = (fi.Length, fi.LastWriteTimeUtc, md5);
++				}
++				return md5;
++			} catch {
++				return "";
++			}
++		}
++
++		// The server's game, into <Mesen home>/NetplayGames, checked against its md5
++		private static async Task<string> Download(string server, string key, ServerGame game, string md5)
++		{
++			string folder = Path.Combine(ConfigManager.HomeFolder, "NetplayGames");
++			Directory.CreateDirectory(folder);
++			string file = game.File;
++			string safe = string.Concat(file.Where(ch => !Path.GetInvalidFileNameChars().Contains(ch)));
++			if(safe.Length == 0 || safe.StartsWith(".") || !IsGameFile(safe)) safe = md5 + (game.Core == "SNES" ? ".sfc" : ".nes");
++			string path = Path.Combine(folder, safe);
++
++			if(Md5OfFile(path) != md5) {
++				byte[] data = await Http.GetByteArrayAsync($"{ServerUrl(server)}/rom?{KeyArg(key)}&core={game.Core}&name={Uri.EscapeDataString(file)}");
++				if(data.Length > MaxGame || Md5Hex(data) != md5) {
++					throw new Exception("the file from the server does not match");
++				}
++				await File.WriteAllBytesAsync(path, data);
++			}
++			return path;
++		}
++
++		private static string Md5Hex(byte[] data)
++		{
++			return Convert.ToHexString(MD5.HashData(data)).ToLowerInvariant();
++		}
++	}
++}
+diff --git a/UI/Utilities/TestRunner.cs b/UI/Utilities/TestRunner.cs
+index 4ada0cb6..2315c99a 100644
+--- a/UI/Utilities/TestRunner.cs
++++ b/UI/Utilities/TestRunner.cs
+@@ -31,6 +31,15 @@ namespace Mesen.Utilities
+ 			EmuApi.InitializeEmu(ConfigManager.HomeFolder, IntPtr.Zero, IntPtr.Zero, true, true, true, true);
+ 			EmuApi.Pause();
+ 
++			//MiSTer netplay: a room or game picked in the BS-X town is played headless too (no file picker)
++			NotificationListener bsxRooms = new();
++			bsxRooms.OnNotification += (e) => {
++				if(e.NotificationType == ConsoleNotificationType.MisterBsxRoomPicked) {
++					MisterBsxRoomPick pick = MisterBsxRoomPick.FromNotification(e.Parameter);
++					Task.Run(() => MisterBsxRooms.Play(pick, null));
++				}
++			};
++
+ 			ConfigApi.SetEmulationFlag(EmulationFlags.ConsoleMode, true);
+ 
+ 			if(!EmuApi.LoadRom(commandLineHelper.FilesToLoad[0], string.Empty)) {
+@@ -61,6 +70,7 @@ namespace Mesen.Utilities
+ 				}
+ 			}
+ 
++			bsxRooms.Dispose();
+ 			EmuApi.Stop();
+ 			EmuApi.Release();
+ 			return result;
+diff --git a/UI/Windows/MainWindow.axaml.cs b/UI/Windows/MainWindow.axaml.cs
+index 2c0e19ea..4ec61ff8 100644
+--- a/UI/Windows/MainWindow.axaml.cs
++++ b/UI/Windows/MainWindow.axaml.cs
+@@ -441,6 +441,13 @@ namespace Mesen.Windows
+ 						ConfigManager.Config.ApplyConfig();
+ 					});
+ 					break;
++
++				case ConsoleNotificationType.MisterBsxRoomPicked: {
++					//MiSTer netplay: a room or game picked in the BS-X town (on the emulation thread: read now, played on the UI thread)
++					MisterBsxRoomPick pick = MisterBsxRoomPick.FromNotification(e.Parameter);
++					Dispatcher.UIThread.Post(async () => await MisterBsxRooms.Play(pick, this));
++					break;
++				}
+ 			}
+ 		}
+ 
+diff --git a/UI/Windows/MisterNetplayWindow.axaml.cs b/UI/Windows/MisterNetplayWindow.axaml.cs
+index c8f8ac42..9336084a 100644
+--- a/UI/Windows/MisterNetplayWindow.axaml.cs
++++ b/UI/Windows/MisterNetplayWindow.axaml.cs
+@@ -14,15 +14,12 @@ using System.Collections.ObjectModel;
+ using System.IO;
+ using System.Linq;
+ using System.Net.Http;
+-using System.Security.Cryptography;
+ using System.Threading.Tasks;
+ using Path = System.IO.Path;
+ 
+ namespace Mesen.Windows
+ {
+ 	// A room on the netplay-server (one line of /rooms)
+-	public record ServerGame(string File, string Core);
+-
+ 	public class MisterNetplayRoom
+ 	{
+ 		public string Id { get; set; } = "";
+@@ -38,15 +35,12 @@ namespace Mesen.Windows
+ 
+ 	// NES netplay with MiSTer and other Mesens, through a netplay-server lobby
+ 	// or direct IP (Core/Netplay/Mister). Joining or hosting loads the game by
+-	// itself: the loaded game, the server's copy, a recent game, the game
+-	// folder, or a file the player picks (always checked by md5).
++	// itself (MisterNetplayGames): the loaded game, the server's copy, a recent
++	// game, the game folder, or a file the player picks (always checked by md5).
+ 	public class MisterNetplayWindow : MesenWindow
+ 	{
+ 		private static MisterNetplayWindow? _instance;
+ 
+-		private static readonly HttpClient _http = new HttpClient() { Timeout = TimeSpan.FromSeconds(5) };
+-		private static readonly Dictionary<string, (long size, DateTime time, string md5)> _md5Cache = new();
+-
+ 		private readonly ObservableCollection<MisterNetplayRoom> _rooms = new();
+ 		private Dictionary<string, ServerGame> _serverGames = new(); // md5 -> file name on the server
+ 		private readonly DispatcherTimer _statusTimer;
+@@ -194,15 +188,8 @@ namespace Mesen.Windows
+ 
+ 		// ---------------------------------------------------------------- rooms
+ 
+-		private string ServerUrl()
+-		{
+-			string s = Cfg.Server.Trim();
+-			if(s.Length == 0) return "";
+-			if(!s.Contains(':')) s += ":7845";
+-			return "http://" + s;
+-		}
+-
+-		private string KeyArg => "key=" + Uri.EscapeDataString(Cfg.Key.Trim().Length > 0 ? Cfg.Key.Trim() : "-");
++		private string ServerUrl() => MisterNetplayGames.ServerUrl(Cfg.Server);
++		private string KeyArg => MisterNetplayGames.KeyArg(Cfg.Key);
+ 
+ 		private async void Refresh()
+ 		{
+@@ -217,16 +204,9 @@ namespace Mesen.Windows
+ 			_refreshing = true;
+ 			try {
+ 				// the rooms and the server's games of both systems Mesen plays with a MiSTer
+-				string rooms = await _http.GetStringAsync($"{url}/rooms?{KeyArg}&core=NES") + "\n" + await _http.GetStringAsync($"{url}/rooms?{KeyArg}&core=SNES");
+-				Dictionary<string, ServerGame> games = new();
+-				foreach(string core in Cores) {
+-					string roms = "";
+-					try { roms = await _http.GetStringAsync($"{url}/roms?{KeyArg}&core={core}"); } catch { }
+-					foreach(string line in roms.Split('\n')) {
+-						string[] f = line.Trim('\r').Split(' ', 3);   // md5 size name
+-						if(f.Length == 3 && f[0].Length == 32) games[f[0]] = new ServerGame(f[2], core);
+-					}
+-				}
++				HttpClient http = MisterNetplayGames.Http;
++				string rooms = await http.GetStringAsync($"{url}/rooms?{KeyArg}&core=NES") + "\n" + await http.GetStringAsync($"{url}/rooms?{KeyArg}&core=SNES");
++				Dictionary<string, ServerGame> games = await MisterNetplayGames.ServerGames(Cfg.Server, Cfg.Key);
+ 				_serverGames = games;
+ 
+ 				string mine = MisterNetplayApi.GetRomMd5();
+@@ -320,7 +300,7 @@ namespace Mesen.Windows
+ 			}
+ 
+ 			List<RecentItem> recent = ConfigManager.Config.RecentFiles.Items
+-				.Where(i => !i.RomFile.Compressed && i.RomFile.Exists && IsGameFile(i.RomFile.Path))
++				.Where(i => !i.RomFile.Compressed && i.RomFile.Exists && MisterNetplayGames.IsGameFile(i.RomFile.Path))
+ 				.Take(10).ToList();
+ 			if(recent.Count > 0) {
+ 				MenuItem rec = new() { Header = "Recent games" };
+@@ -329,7 +309,7 @@ namespace Mesen.Windows
+ 			}
+ 
+ 			items.Add(MenuItem("Choose a file...", async () => {
+-				string? file = await FileDialogHelper.OpenFile(null, this, GameExts);
++				string? file = await FileDialogHelper.OpenFile(null, this, MisterNetplayGames.GameExts);
+ 				if(file != null) HostFile(file);
+ 			}));
+ 
+@@ -356,7 +336,7 @@ namespace Mesen.Windows
+ 		private async void HostFile(string path)
+ 		{
+ 			Busy("Loading " + Path.GetFileNameWithoutExtension(path) + "...");
+-			if(await LoadFile(path, null)) {
++			if(await LoadFile(path)) {
+ 				Busy("");
+ 				Start(true, "", "", true);
+ 			}
+@@ -398,133 +378,28 @@ namespace Mesen.Windows
+ 
+ 		// ---------------------------------------------------------------- finding the game
+ 
+-		// Makes the game with this md5 the loaded one: already loaded, the server's
+-		// copy, a recent game or the game folder, or a file the player picks.
++		// Makes the game with this md5 the loaded one (MisterNetplayGames), its progress in the status
+ 		private async Task<bool> LoadGame(string md5, string name)
+ 		{
+-			if(MisterNetplayApi.GetRomMd5() == md5) return true;
+-
+-			string? path = null;
+-			try {
+-				if(_serverGames.TryGetValue(md5, out ServerGame? sg)) {
+-					Busy($"Downloading {name}...");
+-					path = await Download(sg, md5);
+-				} else {
+-					Busy($"Looking for {name}...");
+-					List<string> folders = new();
+-					if(Cfg.GameFolder.Trim().Length > 0) folders.Add(Cfg.GameFolder.Trim());
+-					List<string> recent = ConfigManager.Config.RecentFiles.Items.Where(i => !i.RomFile.Compressed).Select(i => i.RomFile.Path).ToList();
+-					path = await Task.Run(() => FindLocal(md5, name, recent, folders));
+-				}
+-			} catch(Exception ex) {
+-				Fail($"Could not get {name}: {ex.Message}");
+-				return false;
+-			}
+-
+-			if(path == null) {
+-				Busy("");
+-				this.GetControl<TextBlock>("txtStatus").Text = $"Pick your copy of {name} (it must be the same file as the host's).";
+-				path = await FileDialogHelper.OpenFile(Cfg.GameFolder.Trim().Length > 0 ? Cfg.GameFolder.Trim() : null, this, GameExts);
+-				if(path == null) { UpdateStatus(); return false; }
+-				if(Md5OfFile(path) != md5) {
+-					Fail($"That file is a different version of {name} (not the same file as the host's).");
+-					return false;
+-				}
+-			}
+-			Busy($"Loading {name}...");
+-			return await LoadFile(path, md5);
++			return ShowLoad(await MisterNetplayGames.LoadGame(md5, name, Cfg.Server, Cfg.Key, _serverGames, Busy, PickFile));
+ 		}
+ 
+-		private async Task<bool> LoadFile(string path, string? md5)
++		private async Task<bool> LoadFile(string path)
+ 		{
+-			bool loaded = await Task.Run(() => EmuApi.LoadRom(path, null));
+-			for(int i = 0; loaded && i < 30 && MisterNetplayApi.GetRomMd5().Length != 32; i++) await Task.Delay(100);
+-			string now = MisterNetplayApi.GetRomMd5();
+-			if(!loaded || now.Length != 32 || (md5 != null && now != md5)) {
+-				Fail("Could not load " + Path.GetFileName(path) + " (only NES and SNES games).");
+-				return false;
+-			}
+-			ConfigManager.Config.RecentFiles.AddRecentFile(path, null);
+-			return true;
++			return ShowLoad(await MisterNetplayGames.LoadFile(path, null));
+ 		}
+ 
+-		private static string? FindLocal(string md5, string name, List<string> recentFiles, List<string> folders)
++		private bool ShowLoad(GameLoad load)
+ 		{
+-			List<string> candidates = new();
+-			candidates.AddRange(recentFiles.Where(IsGameFile));
+-			foreach(string dir in recentFiles.Select(f => Path.GetDirectoryName(f) ?? "").Where(d => d.Length > 0).Distinct()) {
+-				candidates.AddRange(SafeFiles(dir, false));
+-			}
+-			foreach(string dir in folders) candidates.AddRange(SafeFiles(dir, true));
+-
+-			// files named like the game first: usually the right one, without hashing everything
+-			string key = new string(name.ToLowerInvariant().Where(char.IsLetterOrDigit).ToArray());
+-			IEnumerable<string> ordered = candidates.Distinct()
+-				.OrderBy(f => new string(Path.GetFileNameWithoutExtension(f).ToLowerInvariant().Where(char.IsLetterOrDigit).ToArray()).Contains(key) ? 0 : 1);
+-			foreach(string f in ordered) {
+-				if(Md5OfFile(f) == md5) return f;
+-			}
+-			return null;
++			if(!load.Ok && load.Error.Length > 0) Fail(load.Error);
++			else if(!load.Ok) UpdateStatus();   // (no file picked)
++			return load.Ok;
+ 		}
+ 
+-		private static IEnumerable<string> SafeFiles(string dir, bool recursive)
+-		{
+-			try {
+-				if(!Directory.Exists(dir)) return Array.Empty<string>();
+-				EnumerationOptions o = new() { RecurseSubdirectories = recursive, MaxRecursionDepth = 5, IgnoreInaccessible = true, MatchCasing = MatchCasing.CaseInsensitive };
+-				return Directory.EnumerateFiles(dir, "*", o).Where(IsGameFile).Take(20000).ToList();
+-			} catch {
+-				return Array.Empty<string>();
+-			}
+-		}
+-
+-		private static string Md5OfFile(string path)
+-		{
+-			try {
+-				FileInfo fi = new(path);
+-				if(!fi.Exists || fi.Length > MaxGame) return "";
+-				lock(_md5Cache) {
+-					if(_md5Cache.TryGetValue(path, out var c) && c.size == fi.Length && c.time == fi.LastWriteTimeUtc) return c.md5;
+-				}
+-				string md5 = Md5Hex(File.ReadAllBytes(path));
+-				lock(_md5Cache) {
+-					_md5Cache[path] = (fi.Length, fi.LastWriteTimeUtc, md5);
+-				}
+-				return md5;
+-			} catch {
+-				return "";
+-			}
+-		}
+-
+-		// The server's game, into <Mesen home>/NetplayGames, checked against its md5
+-		private async Task<string> Download(ServerGame game, string md5)
+-		{
+-			string folder = Path.Combine(ConfigManager.HomeFolder, "NetplayGames");
+-			Directory.CreateDirectory(folder);
+-			string file = game.File;
+-			string safe = string.Concat(file.Where(ch => !Path.GetInvalidFileNameChars().Contains(ch)));
+-			if(safe.Length == 0 || safe.StartsWith(".") || !IsGameFile(safe)) safe = md5 + (game.Core == "SNES" ? ".sfc" : ".nes");
+-			string path = Path.Combine(folder, safe);
+-
+-			if(Md5OfFile(path) != md5) {
+-				byte[] data = await _http.GetByteArrayAsync($"{ServerUrl()}/rom?{KeyArg}&core={game.Core}&name={Uri.EscapeDataString(file)}");
+-				if(data.Length > MaxGame || Md5Hex(data) != md5) {
+-					throw new Exception("the file from the server does not match");
+-				}
+-				await File.WriteAllBytesAsync(path, data);
+-			}
+-			return path;
+-		}
+-
+-		// the systems Mesen plays with a MiSTer, their game files (SNES up to 16 MB, as the server reads)
+-		private static readonly string[] Cores = { "NES", "SNES" };
+-		private static readonly string[] GameExts = { FileDialogHelper.NesExt, "sfc", "smc" };
+-		private const long MaxGame = 16 * 1024 * 1024;
+-		private static bool IsGameFile(string path) => GameExts.Any(e => path.EndsWith("." + e, StringComparison.OrdinalIgnoreCase));
+-
+-		private static string Md5Hex(byte[] data)
++		private async Task<string?> PickFile(string prompt)
+ 		{
+-			return Convert.ToHexString(MD5.HashData(data)).ToLowerInvariant();
++			this.GetControl<TextBlock>("txtStatus").Text = prompt;
++			return await FileDialogHelper.OpenFile(Cfg.GameFolder.Trim().Length > 0 ? Cfg.GameFolder.Trim() : null, this, MisterNetplayGames.GameExts);
+ 		}
+ 	}
+ }
+-- 
+2.43.0
+

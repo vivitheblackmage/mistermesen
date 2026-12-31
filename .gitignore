@@ -1,0 +1,6 @@
+# The upstream tree: recreated by ./setup.sh from MesenCE + patches/
+/MesenCE/
+/releases/
+/dist/
+*.log
+/tools/snes_crc/build/

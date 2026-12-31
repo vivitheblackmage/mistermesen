@@ -1,0 +1,648 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Sat, 05 Dec 2026 16:06:10 +0000
+Subject: [PATCH 28/40] MiSTer netplay: Satellaview, real-time channels over
+ UDP (as the MiSTer's Main)
+
+A live channel the server offers real-time (asked with rt=1) is pushed over
+UDP to the server's netplay port as it changes, and the answer channels it
+names go up the same way, batched, each word numbered and taken once: a
+thread of its own with a socket open from start to end, the cookie, hellos
+and keepalives, HTTP again after 1.5 s without a datagram (the words with
+their sequence), plain answers after a G. A server without the offer: as
+before. Answers dropped when too many wait go to Mesen's log.
+UdpSocket::WaitReadable for the thread's wait.
+---
+ Core/Netplay/Mister/MisterBsx.cpp |   1 +
+ Core/Netplay/Mister/MnpBsxNet.cpp | 353 +++++++++++++++++++++++++++++-
+ Core/Netplay/Mister/MnpBsxNet.h   |  82 ++++++-
+ Utilities/UdpSocket.cpp           |  13 ++
+ Utilities/UdpSocket.h             |   1 +
+ 5 files changed, 440 insertions(+), 10 deletions(-)
+
+diff --git a/Core/Netplay/Mister/MisterBsx.cpp b/Core/Netplay/Mister/MisterBsx.cpp
+index 04830733..a14f4062 100644
+--- a/Core/Netplay/Mister/MisterBsx.cpp
++++ b/Core/Netplay/Mister/MisterBsx.cpp
+@@ -70,6 +70,7 @@ void MisterBsx::GameLoaded(Emulator* emu)
+ 		_bsxNetFor = want;
+ 		if(!want.empty()) {
+ 			_bsxNet = std::make_shared<MnpBsxNet>(host, port, _bsxKey, _bsxName);
++			_bsxNet->SetLog([](const std::string& line) { MessageManager::Log(line); });
+ 			_bsxFromServer = host + ":" + std::to_string(port);
+ 			_bsxFromKey = _bsxKey;
+ 			_bsxFromName = _bsxName;
+diff --git a/Core/Netplay/Mister/MnpBsxNet.cpp b/Core/Netplay/Mister/MnpBsxNet.cpp
+index c81fefb6..8f77e7ad 100644
+--- a/Core/Netplay/Mister/MnpBsxNet.cpp
++++ b/Core/Netplay/Mister/MnpBsxNet.cpp
+@@ -1,7 +1,9 @@
+ #include "pch.h"
+ #include "Netplay/Mister/MnpBsxNet.h"
+ #include "Utilities/HttpClient.h"
++#include <algorithm>
+ #include <cctype>
++#include <cstdio>
+ #include <cstdlib>
+ #include <sstream>
+ #include <string.h>
+@@ -97,10 +99,27 @@ MnpBsxPick MnpBsxPickOf(const MnpBsxRoom& room)
+ 	return room.id == "game" ? MnpBsxPick::Host : MnpBsxPick::Join;
+ }
+ 
++bool MnpBsxRtOfferParse(const std::vector<uint8_t>& f, MnpBsxRtOffer* out)
++{
++	if(f.size() != 32 || memcmp(f.data(), "NPR1", 4)) return false;
++	MnpBsxRtOffer o;
++	o.port = BsxLe16(&f[4]);
++	o.live = BsxLe16(&f[6]);
++	o.first = BsxLe16(&f[8]);
++	o.last = BsxLe16(&f[10]);
++	memcpy(o.token, &f[12], 16);
++	o.taken = BsxLe32(&f[28]);
++	if(!MnpBsxNet::Live(o.live) || !MnpBsxNet::VoteChannel(o.first) || !MnpBsxNet::VoteChannel(o.last) || o.first > o.last) return false;
++	*out = o;
++	return true;
++}
++
+ MnpBsxNet::MnpBsxNet(const std::string& host, uint16_t port, const std::string& key, const std::string& name, unsigned intervalMs)
+ 	: _host(host), _key(key.empty() ? "-" : key), _name(name), _port(port), _intervalMs(intervalMs)
+ {
++	if(!_rtSock.Open(0) || !_rtSock.LocalPort(_rtSelfPort)) _rtSock.Close();
+ 	_thr = std::thread([this] { Run(); });
++	if(_rtSock.IsOpen()) _rtThr = std::thread([this] { RtRun(); });
+ }
+ 
+ MnpBsxNet::~MnpBsxNet()
+@@ -110,7 +129,21 @@ MnpBsxNet::~MnpBsxNet()
+ 		_quit = true;
+ 	}
+ 	_cv.notify_all();
++	RtWake();
+ 	if(_thr.joinable()) _thr.join();
++	if(_rtThr.joinable()) _rtThr.join();
++	_rtSock.Close();
++}
++
++void MnpBsxNet::SetLog(std::function<void(const std::string&)> log)
++{
++	std::lock_guard<std::mutex> g(_mtx);
++	_log = log;
++}
++
++void MnpBsxNet::Log(const std::string& line)
++{
++	if(_log) _log("[BS-X] " + line);
+ }
+ 
+ std::string MnpBsxNet::KeyArg()
+@@ -185,12 +218,97 @@ void MnpBsxNet::Vote(uint16_t ch)
+ 	if(!VoteChannel(ch)) return;
+ 	{
+ 		std::lock_guard<std::mutex> g(_mtx);
+-		if(_votes.size() >= VOTES_QUEUED) return;
+-		_votes.push_back(ch);
++		if(_rtHave && ch >= _rtOffer.first && ch <= _rtOffer.last) {
++			// a word of the real-time channel: its own list, its own way up (RtRun)
++			if(_rtWords.size() >= RT_WORDS_HELD) {
++				_rtDropped++;
++				Log("a word dropped: " + std::to_string(_rtWords.size()) + " wait already (" + std::to_string(_rtDropped) + " dropped so far)");
++				return;
++			}
++			_rtWords.push_back({ _rtId++, ch });
++			RtWake();
++		} else {
++			if(_votes.size() >= VOTES_QUEUED) {
++				_votesDropped++;
++				Log("an answer dropped: " + std::to_string(_votes.size()) + " wait already (" + std::to_string(_votesDropped) + " dropped so far)");
++				return;
++			}
++			_votes.push_back(ch);
++		}
+ 	}
+ 	_cv.notify_all();
+ }
+ 
++MnpBsxNet::RtState MnpBsxNet::GetRtState()
++{
++	std::lock_guard<std::mutex> g(_mtx);
++	return _rtState;
++}
++
++unsigned MnpBsxNet::RtPushes()
++{
++	std::lock_guard<std::mutex> g(_mtx);
++	return _rtPushes;
++}
++
++unsigned MnpBsxNet::RtUps()
++{
++	std::lock_guard<std::mutex> g(_mtx);
++	return _rtUps;
++}
++
++unsigned MnpBsxNet::RtWordsWaiting()
++{
++	std::lock_guard<std::mutex> g(_mtx);
++	return (unsigned)_rtWords.size();
++}
++
++unsigned MnpBsxNet::Voted()
++{
++	std::lock_guard<std::mutex> g(_mtx);
++	return _voted;
++}
++
++// RtWake: the real-time thread looks at once (a word, an offer, the end): a
++// datagram to its own socket, which it reads and passes over
++void MnpBsxNet::RtWake()
++{
++	uint32_t loopback;
++	if(_rtSelfPort && UdpSocket::ParseIPv4("127.0.0.1", loopback)) _rtSock.SendTo("w", 1, loopback, _rtSelfPort);
++}
++
++// RtTaken: the server has every word of the session to seq: off the list
++// (sequences wrap as the server's u32 does)
++void MnpBsxNet::RtTaken(uint32_t seq)
++{
++	while(!_rtWords.empty() && (int32_t)(_rtWords.front().first - _rtBase - seq) <= 0) _rtWords.pop_front();
++}
++
++bool MnpBsxNet::RtByHttp()
++{
++	return _rtHave && _rtState != RtState::On && !_rtWords.empty();
++}
++
++// RtTakeOffer (the HTTP thread): a live channel's answer offered it real-time.
++// The same token again: only what it says is taken comes off the list. Another
++// one (a first offer, or the server forgot the last) is a new session: the
++// oldest word waiting is the one after what it has taken.
++void MnpBsxNet::RtTakeOffer(const MnpBsxRtOffer& o)
++{
++	if(_rtHave && !_rtGone && _rtOffer.live == o.live && !memcmp(_rtOffer.token, o.token, sizeof(o.token))) {
++		RtTaken(o.taken);
++		return;
++	}
++	_rtOffer = o;
++	_rtHave = true;
++	_rtGone = false;
++	_rtState = RtState::Trying;
++	_rtLiveSeq = 0;
++	_rtBase = (_rtWords.empty() ? _rtId : _rtWords.front().first) - 1 - o.taken;
++	Log("the server has the live channel real-time: trying UDP");
++	RtWake();
++}
++
+ bool MnpBsxNet::Stopping()
+ {
+ 	std::lock_guard<std::mutex> g(_mtx);
+@@ -251,15 +369,54 @@ void MnpBsxNet::Run()
+ 				_votes.pop_front();
+ 			}
+ 			std::string body;
+-			HttpClient::Request(_host, _port, "POST", "/bsx/vote?" + KeyArg() + "&ch=" + std::to_string(ch) + Who(), "",
++			int code = HttpClient::Request(_host, _port, "POST", "/bsx/vote?" + KeyArg() + "&ch=" + std::to_string(ch) + Who(), "",
++				"application/x-www-form-urlencoded", &body, 4096, [this] { return Stopping(); });
++			std::lock_guard<std::mutex> g(_mtx);
++			if(code == 200) _voted++;
++		}
++		// the real-time channel's words while its UDP is not up: over HTTP, one
++		// at a time from the oldest, with the token and the sequence (the server
++		// hears each once, whichever way it came first); after a G as plain
++		// answers, until a new offer takes them
++		for(;;) {
++			uint32_t id, seq;
++			uint16_t ch;
++			bool plain;
++			char token[33];
++			{
++				std::lock_guard<std::mutex> g(_mtx);
++				if(_quit || !RtByHttp() || std::chrono::steady_clock::now() < _rtHttpRetry) break;
++				id = _rtWords.front().first;
++				seq = id - _rtBase;
++				ch = _rtWords.front().second;
++				plain = _rtGone;
++				for(int i = 0; i < 16; i++) snprintf(token + 2 * i, 3, "%02x", _rtOffer.token[i]);
++			}
++			std::string body;
++			std::string rt = plain ? std::string() : "&rt=" + std::string(token) + "&seq=" + std::to_string(seq);
++			int code = HttpClient::Request(_host, _port, "POST", "/bsx/vote?" + KeyArg() + "&ch=" + std::to_string(ch) + rt + Who(), "",
+ 				"application/x-www-form-urlencoded", &body, 4096, [this] { return Stopping(); });
++			std::lock_guard<std::mutex> g(_mtx);
++			if(code < 0) {
++				// no answer: kept for the next try (or the UDP, when it is up again)
++				_rtHttpRetry = std::chrono::steady_clock::now() + std::chrono::milliseconds(RT_HTTP_RETRY_MS);
++				break;
++			}
++			if(code == 200) _voted++;
++			// taken, or refused as any answer is (too fast: the server counts it
++			// taken); by its own number, as a new offer may have come meanwhile
++			while(!_rtWords.empty() && (int32_t)(_rtWords.front().first - id) <= 0) _rtWords.pop_front();
+ 		}
+-		// a live channel, again and again while it is read
++		// a live channel, again and again while it is read (not the real-time
++		// channel while its UDP is up: the server pushes it); with rt=1, so a
++		// server that has it real-time offers it
+ 		auto now = std::chrono::steady_clock::now();
+ 		uint16_t lci = 0;
+ 		{
+ 			std::lock_guard<std::mutex> g(_mtx);
+-			if(_liveLci && now - _liveAsked < std::chrono::milliseconds(LIVE_IDLE_MS) && now >= nextLive) {
++			_httpKick = false;
++			bool byUdp = _rtHave && _rtState == RtState::On && _rtOffer.live == _liveLci;
++			if(_liveLci && now - _liveAsked < std::chrono::milliseconds(LIVE_IDLE_MS) && now >= nextLive && !byUdp) {
+ 				lci = _liveLci;
+ 			} else if(_liveLci && now - _liveAsked >= std::chrono::milliseconds(LIVE_IDLE_MS)) {
+ 				_liveLci = 0;
+@@ -268,20 +425,27 @@ void MnpBsxNet::Run()
+ 		if(lci) {
+ 			nextLive = now + std::chrono::milliseconds(LIVE_MS);
+ 			std::string body;
+-			int code = Get("/bsx/ch?" + KeyArg() + "&lci=" + std::to_string(lci) + Who(), &body);
++			int code = Get("/bsx/ch?" + KeyArg() + "&lci=" + std::to_string(lci) + "&rt=1" + Who(), &body);
+ 			uint32_t v = 0;
+ 			MnpBsxFiles got;
+ 			std::lock_guard<std::mutex> g(_mtx);
+ 			auto it = got.end();
+ 			if(code == 200 && MnpBsxParse(body, &v, &got) && (it = got.find(MnpBsxKey(lci, 0))) != got.end()) {
+ 				_liveData[lci].swap(it->second);
++				auto offer = got.find(MnpBsxKey(MNP_BSX_LCI_RT_OFFER, 0));
++				MnpBsxRtOffer o;
++				if(offer != got.end() && MnpBsxRtOfferParse(offer->second, &o) && o.live == lci && _rtSock.IsOpen()) RtTakeOffer(o);
+ 			}
+ 		}
+ 		if(std::chrono::steady_clock::now() < nextPoll) {
+ 			std::unique_lock<std::mutex> lk(_mtx);
+ 			auto until = nextPoll;
+-			if(_liveLci && nextLive < until) until = nextLive;
+-			_cv.wait_until(lk, until, [this] { return _quit || !_wanted.empty() || !_votes.empty(); });
++			bool byUdp = _rtHave && _rtState == RtState::On && _rtOffer.live == _liveLci;
++			if(_liveLci && !byUdp && nextLive < until) until = nextLive;
++			if(RtByHttp() && _rtHttpRetry < until) until = _rtHttpRetry;
++			_cv.wait_until(lk, until, [this] {
++				return _quit || !_wanted.empty() || !_votes.empty() || _httpKick || (RtByHttp() && std::chrono::steady_clock::now() >= _rtHttpRetry);
++			});
+ 			continue;
+ 		}
+ 		nextPoll = std::chrono::steady_clock::now() + std::chrono::milliseconds(_intervalMs);
+@@ -302,3 +466,176 @@ void MnpBsxNet::Run()
+ 		}
+ 	}
+ }
++
++// ---- the real-time channel's UDP (the MiSTer project's SPEC 16.11) ----
++
++static void BsxPut16(uint8_t* p, uint16_t v)
++{
++	p[0] = (uint8_t)v;
++	p[1] = (uint8_t)(v >> 8);
++}
++
++static void BsxPut32(uint8_t* p, uint32_t v)
++{
++	BsxPut16(p, (uint16_t)v);
++	BsxPut16(p + 2, (uint16_t)(v >> 16));
++}
++
++// RtRun: the real-time channel's thread, as Main's rt_run. It reads its socket;
++// everything it shares is in the store under _mtx, and the HTTP thread is told
++// through _httpKick and _cv. The emulation thread reads the store through
++// File() as it always has.
++void MnpBsxNet::RtRun()
++{
++	typedef std::chrono::steady_clock clk;
++	typedef std::chrono::milliseconds ms;
++	uint32_t srvIp = 0;
++	uint16_t srvPort = 0;              // network order; 0: none yet
++	uint8_t token[16] = {};            // the session the address is for
++	uint8_t cookie[8] = {};            // the server's for this address (zeros until it gave one)
++	bool have = false;
++	clk::time_point since, lastU, lastWordsU, lastHeard, lastHello, resolveAgain;
++	uint32_t sentTo = 0;               // the newest word (its number) a U carried
++	bool resolveLogged = false;
++	RtState seen = RtState::Off;       // the state at the last look: trying anew starts the hellos anew
++	for(;;) {
++		auto now = clk::now();
++		auto wakeAt = now + ms(1000);
++		auto soon = [&](clk::time_point t) {
++			if(t < wakeAt) wakeAt = t;
++		};
++		bool resolve = false;
++		uint16_t port = 0;
++		uint8_t out[39 + 2 * RT_WORDS_PER_U];
++		size_t outN = 0;
++		bool kick = false;
++		{
++			std::lock_guard<std::mutex> g(_mtx);
++			if(_quit) break;
++			// a session is used while the program reads its live channel, or a word waits
++			bool reading = _liveLci == _rtOffer.live && now - _liveAsked < ms(LIVE_IDLE_MS);
++			bool active = _rtHave && !_rtGone && (reading || !_rtWords.empty());
++			if(reading) soon(_liveAsked + ms(LIVE_IDLE_MS));
++			if(!active) {
++				if(_rtHave && !_rtGone && _rtState != RtState::Off) _rtState = RtState::Off;   // resting: the server forgets it in a minute
++			} else if(!have || memcmp(token, _rtOffer.token, sizeof(token))) {
++				if(now >= resolveAgain) {
++					resolve = true;
++					port = _rtOffer.port ? _rtOffer.port : _port;
++					memcpy(token, _rtOffer.token, sizeof(token));
++				} else {
++					soon(resolveAgain);
++				}
++			} else {
++				if(_rtState == RtState::Off) _rtState = RtState::Trying;   // read again after a pause: the same session
++				if(_rtState == RtState::On && now - lastHeard >= ms(RT_FALLBACK_MS)) {
++					Log("nothing from the server over UDP for " + std::to_string(RT_FALLBACK_MS) + " ms: the live channel over HTTP again");
++					_rtState = RtState::Trying;
++					_httpKick = kick = true;
++				}
++				if(_rtState == RtState::Trying && seen != RtState::Trying) {
++					// (a new offer, a pause, a fallback): hellos at once and often again
++					since = now;
++					lastHello = clk::time_point();
++				}
++				// U: the token, the cookie, the newest push, then the words from the oldest not taken
++				auto up = [&](bool words) {
++					memcpy(out, "NPR1U", 5);
++					out[5] = 0;
++					memcpy(out + 6, token, 16);
++					memcpy(out + 22, cookie, 8);
++					BsxPut32(out + 30, _rtLiveSeq);
++					size_t n = words ? std::min(_rtWords.size(), RT_WORDS_PER_U) : 0;
++					BsxPut32(out + 34, n ? _rtWords.front().first - _rtBase : 0);
++					out[38] = (uint8_t)n;
++					for(size_t i = 0; i < n; i++) BsxPut16(out + 39 + 2 * i, _rtWords[i].second);
++					outN = 39 + 2 * n;
++					lastU = now;
++					if(n) {
++						sentTo = _rtWords[n - 1].first;
++						lastWordsU = now;
++						_rtUps++;
++					}
++				};
++				if(_rtState == RtState::Trying) {
++					// hellos: the words go over HTTP meanwhile (and the server takes each once)
++					ms gap(now - since < ms(RT_HELLO_FOR_MS) ? RT_HELLO_MS : RT_HELLO_SLOW_MS);
++					if(now - lastHello >= gap) {
++						up(false);
++						lastHello = now;
++					}
++					soon(lastHello + gap);
++				} else if(_rtState == RtState::On) {
++					bool unsent = !_rtWords.empty() && (int32_t)(_rtWords.back().first - sentTo) > 0;
++					bool due = now - lastU >= ms(RT_KEEPALIVE_MS);
++					if(unsent && now - lastU >= ms(RT_GAP_MS)) due = true;
++					if(!_rtWords.empty() && now - lastWordsU >= ms(RT_RESEND_MS)) due = true;
++					if(due) up(true);
++					if(unsent && !due) soon(lastU + ms(RT_GAP_MS));
++					if(!_rtWords.empty()) soon(lastWordsU + ms(RT_RESEND_MS));
++					soon(lastU + ms(RT_KEEPALIVE_MS));
++					soon(lastHeard + ms(RT_FALLBACK_MS));
++				}
++			}
++			seen = _rtState;
++		}
++		if(kick) _cv.notify_all();
++		if(resolve) {
++			have = UdpSocket::Resolve(_host, port, srvIp, srvPort);
++			memset(cookie, 0, sizeof(cookie));
++			sentTo = 0;
++			since = now;
++			lastHello = lastU = lastWordsU = clk::time_point();
++			if(!have) {
++				std::lock_guard<std::mutex> g(_mtx);
++				if(!resolveLogged) Log("no UDP to " + _host + " for the real-time channel: over HTTP");
++				resolveLogged = true;
++				resolveAgain = now + ms(RT_HELLO_SLOW_MS);
++			}
++			continue;   // a hello at once
++		}
++		if(outN && have) _rtSock.SendTo(out, outN, srvIp, srvPort);
++
++		int wait = (int)std::chrono::duration_cast<ms>(wakeAt - clk::now()).count();
++		if(!_rtSock.WaitReadable(wait < 0 ? 0 : wait + 1)) continue;
++		uint8_t in[1500];
++		uint32_t fromIp;
++		uint16_t fromPort;
++		int n;
++		while((n = _rtSock.RecvFrom(in, sizeof(in), fromIp, fromPort)) >= 0) {
++			// only the server's (a wake from another thread is passed over here)
++			if(!have || fromIp != srvIp || fromPort != srvPort || n < 6 || memcmp(in, "NPR1", 4)) continue;
++			auto at = clk::now();
++			std::lock_guard<std::mutex> g(_mtx);
++			if(!_rtHave || _rtGone || memcmp(token, _rtOffer.token, sizeof(token))) continue;   // an old session's
++			char type = (char)in[4];
++			if(type == 'C' && n == 14) {
++				// the cookie for this address (the first, a new minute's, or the router gave another port): again at once
++				memcpy(cookie, in + 6, 8);
++				lastHello = lastU = clk::time_point();
++			} else if(type == 'G' && n == 6) {
++				Log("the server no longer knows the real-time session: over HTTP until it offers one again");
++				_rtGone = true;
++				_rtState = RtState::Off;
++				_httpKick = true;
++				_cv.notify_all();
++			} else if((type == 'A' && n == 22) || (type == 'L' && n >= 18 && n == 18 + BsxLe16(in + 16))) {
++				lastHeard = at;
++				RtTaken(BsxLe32(in + 6));
++				if(type == 'A') memcpy(cookie, in + 14, 8);
++				uint32_t seq = BsxLe32(in + 10);
++				if(type == 'L' && BsxLe16(in + 14) == _rtOffer.live && (int32_t)(seq - _rtLiveSeq) > 0) {
++					// the newest packet: in the store File() reads, so it is there when stream 2
++					// tunes back to the live channel (a program that tuned to an answer channel meanwhile)
++					_liveData[_rtOffer.live].assign(in + 18, in + n);
++					_rtLiveSeq = seq;
++					_rtPushes++;
++				}
++				if(_rtState != RtState::On) {
++					Log("the live channel real-time over UDP");
++					_rtState = RtState::On;
++				}
++			}
++		}
++	}
++}
+diff --git a/Core/Netplay/Mister/MnpBsxNet.h b/Core/Netplay/Mister/MnpBsxNet.h
+index 1a895a78..63ea2ae7 100644
+--- a/Core/Netplay/Mister/MnpBsxNet.h
++++ b/Core/Netplay/Mister/MnpBsxNet.h
+@@ -8,17 +8,21 @@
+ // running program's fast channels ($3000-$3EFF) come from GET /bsx/ch when
+ // it asks for them, the live channels ($3F40-$3F4F) again every 250 ms while
+ // they are read, and an answer channel ($2000-$2FFF) tuned on stream 2 goes
+-// to POST /bsx/vote. The thread touches only its sockets and this store.
++// to POST /bsx/vote. A live channel the server has real-time comes over UDP
++// instead, with its answer channels (below). The threads touch only their
++// sockets and this store.
+ #pragma once
+ #include <chrono>
+ #include <condition_variable>
+ #include <cstdint>
+ #include <deque>
++#include <functional>
+ #include <map>
+ #include <mutex>
+ #include <string>
+ #include <thread>
+ #include <vector>
++#include "Utilities/UdpSocket.h"
+ 
+ typedef std::map<uint32_t, std::vector<uint8_t>> MnpBsxFiles;   // key: lci << 16 | n
+ 
+@@ -54,6 +58,24 @@ MnpBsxRooms MnpBsxRoomIndex(const std::string& text);
+ enum class MnpBsxPick { Nothing, Host, Join, Elsewhere };
+ MnpBsxPick MnpBsxPickOf(const MnpBsxRoom& room);
+ 
++// Real-time channels (Main's bsx_net.h, the MiSTer project's SPEC 16.11): a
++// live channel the server pushes over UDP as it changes, and the answer
++// channels that go with it sent up the same way, instead of a POST each and a
++// fetch every 250 ms. The live channel is asked with rt=1; a server that has it
++// real-time answers with an offer beside the channel's file, on logical
++// channel $FFFE: "NPR1", the UDP port (u16; 0: the HTTP port), the live
++// channel, the first and last answer channel (u16 each), a token of 16 bytes
++// and the words the session has taken so far (u32), little-endian.
++constexpr uint16_t MNP_BSX_LCI_RT_OFFER = 0xFFFE;
++struct MnpBsxRtOffer
++{
++	uint16_t port, live, first, last;
++	uint8_t token[16];
++	uint32_t taken;
++};
++// false for anything else (and then *out is unchanged)
++bool MnpBsxRtOfferParse(const std::vector<uint8_t>& file, MnpBsxRtOffer* out);
++
+ class MnpBsxNet
+ {
+ public:
+@@ -70,8 +92,29 @@ public:
+ 	static bool VoteChannel(uint16_t ch) { return ch >= VOTE_FIRST && ch <= VOTE_LAST; }
+ 	static bool Live(uint16_t lci) { return lci >= LIVE_FIRST && lci <= LIVE_LAST; }
+ 
++	// The real-time channel, as Main has it: its own thread and UDP socket.
++	//   Off: no offer; everything over HTTP as before.
++	//   Trying: an offer: a hello (a U without words) at once, every
++	//     RT_HELLO_MS for RT_HELLO_FOR_MS, then every RT_HELLO_SLOW_MS; the live
++	//     channel still over HTTP, its words over HTTP with the token and their
++	//     sequence (the server hears each once, whichever way it came).
++	//   On: the server answered: the live channel no longer fetched, each push
++	//     the newest in the store File() reads; the words up in U datagrams, all
++	//     not yet taken from the oldest: at once when RT_GAP_MS have passed since
++	//     the last, else at the end of them; again after RT_RESEND_MS; a U
++	//     without words after RT_KEEPALIVE_MS.
++	//   Nothing from the server for RT_FALLBACK_MS: Trying, and HTTP at once. A
++	//   G (the server does not know the token): Off until a new offer.
++	// The session rests when the live channel is not read for LIVE_IDLE_MS and
++	// no word waits. A word is never dropped without the log saying so.
++	enum class RtState { Off, Trying, On };
++	static constexpr unsigned RT_HELLO_MS = 250, RT_HELLO_FOR_MS = 3000, RT_HELLO_SLOW_MS = 5000;
++	static constexpr unsigned RT_GAP_MS = 20, RT_RESEND_MS = 150, RT_KEEPALIVE_MS = 250, RT_FALLBACK_MS = 1500;
++	static constexpr unsigned RT_HTTP_RETRY_MS = 500;
++	static constexpr size_t RT_WORDS_HELD = 1024, RT_WORDS_PER_U = 64;
++
+ 	MnpBsxNet(const std::string& host, uint16_t port, const std::string& key, const std::string& name, unsigned intervalMs = 30000);
+-	~MnpBsxNet();   // stops and joins the thread
++	~MnpBsxNet();   // stops and joins the threads
+ 
+ 	uint32_t Version();   // 0 until the first broadcast has arrived
+ 	// channel lci's file n: the broadcast's, a fast channel fetched, a live
+@@ -79,6 +122,14 @@ public:
+ 	bool File(uint16_t lci, int n, std::vector<uint8_t>& out);
+ 	void Want(uint16_t lci);   // a fast channel: fetch it now
+ 	void Vote(uint16_t ch);    // an answer channel: send it
++	// where the lines worth a log go (a word dropped, the real-time channel up
++	// or down); none by default, the tests' and the core's own
++	void SetLog(std::function<void(const std::string&)> log);
++	RtState GetRtState();
++	unsigned RtPushes();        // pushes taken so far (tests)
++	unsigned RtUps();           // U datagrams with words sent so far (tests)
++	unsigned RtWordsWaiting();  // words the server has not taken yet (tests)
++	unsigned Voted();           // answers the server took over HTTP (tests)
+ 
+ private:
+ 	std::string _host, _key, _name;
+@@ -95,12 +146,39 @@ private:
+ 	std::map<uint16_t, std::vector<uint8_t>> _liveData;
+ 	uint16_t _liveLci = 0;
+ 	std::chrono::steady_clock::time_point _liveAsked;
++	unsigned _votesDropped = 0, _voted = 0;
++	std::function<void(const std::string&)> _log;
+ 	std::thread _thr;
+ 
++	// the real-time channel's store (under _mtx)
++	bool _rtHave = false;            // an offer is there
++	bool _rtGone = false;            // the server answered G: its words go as plain answers until a new offer
++	MnpBsxRtOffer _rtOffer = {};
++	RtState _rtState = RtState::Off;
++	// the words not taken yet: a number of our own and the channel; a word's
++	// sequence in the session is its number less _rtBase
++	std::deque<std::pair<uint32_t, uint16_t>> _rtWords;
++	uint32_t _rtId = 1, _rtBase = 0;
++	uint32_t _rtLiveSeq = 0;         // the newest push's sequence
++	unsigned _rtPushes = 0, _rtUps = 0, _rtDropped = 0;
++	std::chrono::steady_clock::time_point _rtHttpRetry;   // a sequenced POST not answered: again from then
++	bool _httpKick = false;          // the HTTP thread looks at once (the UDP went quiet)
++	// the real-time thread's socket, open from start to end (so another thread
++	// may wake it with a datagram to itself); only that thread reads it
++	UdpSocket _rtSock;
++	uint16_t _rtSelfPort = 0;
++	std::thread _rtThr;
++
+ 	std::string KeyArg();
+ 	std::string Who();
+ 	int Get(const std::string& path, std::string* body);
+ 	bool Stopping();
+ 	void Fetch(uint16_t lci);
+ 	void Run();
++	void Log(const std::string& line);   // (under _mtx)
++	bool RtByHttp();                     // (under _mtx) the real-time words go over HTTP now
++	void RtTaken(uint32_t seq);          // (under _mtx)
++	void RtTakeOffer(const MnpBsxRtOffer& o);   // (under _mtx)
++	void RtWake();
++	void RtRun();
+ };
+diff --git a/Utilities/UdpSocket.cpp b/Utilities/UdpSocket.cpp
+index 7941213b..c05d756b 100644
+--- a/Utilities/UdpSocket.cpp
++++ b/Utilities/UdpSocket.cpp
+@@ -9,6 +9,7 @@ typedef int socklen_t;
+ #define UDP_FD(fd) ((SOCKET)(fd))
+ #else
+ #include <sys/socket.h>
++#include <sys/select.h>
+ #include <netinet/in.h>
+ #include <arpa/inet.h>
+ #include <netdb.h>
+@@ -76,6 +77,18 @@ int UdpSocket::RecvFrom(uint8_t* buf, size_t cap, uint32_t& ip, uint16_t& port)
+ 	return n;
+ }
+ 
++bool UdpSocket::WaitReadable(int timeoutMs)
++{
++	if(!_open) return false;
++	fd_set fs;
++	FD_ZERO(&fs);
++	FD_SET(UDP_FD(_fd), &fs);
++	timeval tv;
++	tv.tv_sec = timeoutMs / 1000;
++	tv.tv_usec = (timeoutMs % 1000) * 1000;
++	return select((int)UDP_FD(_fd) + 1, &fs, nullptr, nullptr, &tv) > 0;
++}
++
+ void UdpSocket::SendTo(const void* buf, size_t len, uint32_t ip, uint16_t port)
+ {
+ 	if(!_open) return;
+diff --git a/Utilities/UdpSocket.h b/Utilities/UdpSocket.h
+index d1931f3d..6a5dc356 100644
+--- a/Utilities/UdpSocket.h
++++ b/Utilities/UdpSocket.h
+@@ -19,6 +19,7 @@ public:
+ 	bool IsOpen() const { return _open; }
+ 
+ 	int RecvFrom(uint8_t* buf, size_t cap, uint32_t& ip, uint16_t& port);   // length, or -1 when nothing waits
++	bool WaitReadable(int timeoutMs);                               // true when a datagram waits (within the time)
+ 	void SendTo(const void* buf, size_t len, uint32_t ip, uint16_t port);
+ 	bool LocalPort(uint16_t& port);                                 // this socket's port (network order)
+ 
+-- 
+2.43.0
+

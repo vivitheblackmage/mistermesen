@@ -1,0 +1,1046 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Sat, 28 Nov 2026 01:17:47 +0000
+Subject: [PATCH 14/16] MiSTer netplay: the session engine as the MiSTer's
+ today (SNES's protocol version 2, the join taking the host's settings); Mesen
+ still takes the peer's core build and settings
+---
+ Core/Netplay/Mister/MnpProto.cpp   | 192 +++++++++++++++++++++++++----
+ Core/Netplay/Mister/MnpProto.h     | 151 +++++++++++++++++++++--
+ Core/Netplay/Mister/MnpSession.cpp | 149 ++++++++++++++++------
+ Core/Netplay/Mister/MnpSession.h   |  65 +++++++---
+ 4 files changed, 470 insertions(+), 87 deletions(-)
+
+diff --git a/Core/Netplay/Mister/MnpProto.cpp b/Core/Netplay/Mister/MnpProto.cpp
+index d362a7b6..89943349 100644
+--- a/Core/Netplay/Mister/MnpProto.cpp
++++ b/Core/Netplay/Mister/MnpProto.cpp
+@@ -11,13 +11,21 @@ namespace netplay {
+ // ---------------------------------------------------------------------------
+ // Mailbox
+ 
+-bool decode_local(uint64_t w, uint32_t frame, uint8_t session, uint8_t *joy)
++bool decode_local(System s, uint64_t w, uint32_t frame, uint8_t session, uint16_t *joy)
+ {
+ 	uint32_t hi = (uint32_t)(w >> 32), lo = (uint32_t)w;
+-	uint32_t tag = (frame & 0xFFFF) << 16 | (uint32_t)session << 8;
+-	if ((hi & 0xFFFFFF00) != tag || (lo & 0xFFFFFF00) != tag) return false;
+-	if ((hi & 0xFF) != (lo & 0xFF)) return false;
+-	*joy = (uint8_t)lo;
++	uint32_t tag = entry_tag(s, frame, session), m = joy_mask(s);
++	if ((hi & ~m) != tag || (lo & ~m) != tag) return false;
++	if ((hi & m) != (lo & m)) return false;
++	*joy = (uint16_t)(lo & m);
++	return true;
++}
++
++bool decode_local(uint64_t w, uint32_t frame, uint8_t session, uint8_t *joy)
++{
++	uint16_t j;
++	if (!decode_local(SYS_NES, w, frame, session, &j)) return false;
++	*joy = (uint8_t)j;
+ 	return true;
+ }
+ 
+@@ -37,6 +45,7 @@ Status decode_status(uint64_t w)
+ 	s.state  = (uint8_t)((w >> 24) & 0x07);
+ 	s.error  = (uint8_t)(w >> 16);
+ 	s.stalls = (uint16_t)w;
++	s.ran    = (w >> 27) & 1;
+ 	return s;
+ }
+ 
+@@ -54,18 +63,88 @@ uint32_t pack_settings(const Settings &s)
+ 	     | (uint32_t)(s.debug_dots & 1) << 12;
+ }
+ 
+-Settings unpack_settings(uint32_t w)
++uint32_t pack_settings(const GbSettings &s)
+ {
+-	Settings s {};
+-	s.sys_type   = (uint8_t)(w & 7);
+-	s.ram_clear  = (uint8_t)(w >> 3 & 3);
+-	s.ppu_reset  = (uint8_t)(w >> 5 & 1);
+-	s.extra_spr  = (uint8_t)(w >> 6 & 1);
+-	s.mask_edges = (uint8_t)(w >> 7 & 3);
+-	s.overscan   = (uint8_t)(w >> 9 & 3);
+-	s.debug_dots = (uint8_t)(w >> 12 & 1);
+-	s.cheats_off = 1;
+-	return s;
++	return (uint32_t)(s.system & 3)
++	     | (uint32_t)(s.mapper & 7) << 2
++	     | (uint32_t)(s.extra_spr & 1) << 5
++	     | (uint32_t)(s.gba_mode & 1) << 6
++	     | (uint32_t)(s.fast_boot & 1) << 7
++	     | (uint32_t)(s.audio_mode & 1) << 8
++	     | (uint32_t)(s.dupe_save & 1) << 9
++	     | (uint32_t)(s.ext1 & 3) << 10
++	     | (uint32_t)(s.ext2 & 3) << 12;
++}
++
++uint32_t pack_settings(const SnesSettings &s)
++{
++	return (uint32_t)(s.region & 3)
++	     | (uint32_t)(s.header & 7) << 2
++	     | (uint32_t)(s.blend_off & 1) << 5
++	     | (uint32_t)(s.aclk & 1) << 6
++	     | (uint32_t)(s.wram & 3) << 7
++	     | (uint32_t)(s.aram & 3) << 9
++	     | (uint32_t)(s.gsu_slowrom & 1) << 11
++	     | (uint32_t)(s.sufami_swap & 1) << 12;
++}
++
++uint32_t pack_settings(const NeoSettings &s)
++{
++	return (uint32_t)(s.sys_type & 1)
++	     | (uint32_t)(s.video & 1) << 1
++	     | (uint32_t)(s.bios_orig & 1) << 2
++	     | (uint32_t)(s.dips & 7) << 3;
++}
++
++void unpack_settings(uint32_t v, Settings *s)
++{
++	*s = Settings();
++	s->sys_type   = v & 7;
++	s->ram_clear  = (v >> 3) & 3;
++	s->ppu_reset  = (v >> 5) & 1;
++	s->extra_spr  = (v >> 6) & 1;
++	s->mask_edges = (v >> 7) & 3;
++	s->overscan   = (v >> 9) & 3;
++	s->debug_dots = (v >> 12) & 1;
++}
++
++void unpack_settings(uint32_t v, SnesSettings *s)
++{
++	*s = SnesSettings();
++	s->region      = v & 3;
++	s->header      = (v >> 2) & 7;
++	s->blend_off   = (v >> 5) & 1;
++	s->aclk        = (v >> 6) & 1;
++	s->wram        = (v >> 7) & 3;
++	s->aram        = (v >> 9) & 3;
++	s->gsu_slowrom = (v >> 11) & 1;
++	s->sufami_swap = (v >> 12) & 1;
++}
++
++void unpack_settings(uint32_t v, GbSettings *s)
++{
++	*s = GbSettings();
++	s->system     = v & 3;
++	s->mapper     = (v >> 2) & 7;
++	s->extra_spr  = (v >> 5) & 1;
++	s->gba_mode   = (v >> 6) & 1;
++	s->fast_boot  = (v >> 7) & 1;
++	s->audio_mode = (v >> 8) & 1;
++	s->dupe_save  = (v >> 9) & 1;
++	s->ext1       = (v >> 10) & 3;
++	s->ext2       = (v >> 12) & 3;
++}
++
++bool settings_takeable(System sys, uint32_t ours, uint32_t theirs)
++{
++	uint32_t d = ours ^ theirs;
++	switch (sys)
++	{
++	case SYS_NES:  return d && !(d & ~0x1FFFu);   // (13 bits, pack_settings(Settings))
++	case SYS_SNES: return d && !(d & ~0x1FFFu);
++	case SYS_GB2P: return d && !(d & ~0x3FFu);    // bits 10-13: the games' extensions
++	default:       return false;
++	}
+ }
+ 
+ const char *reject_text(uint8_t r)
+@@ -74,19 +153,34 @@ const char *reject_text(uint8_t r)
+ 	{
+ 	case REJ_OK:        return "OK";
+ 	case REJ_PROTOCOL:  return "Different netplay version";
+-	case REJ_CORE:      return "Different NES core build";
++	case REJ_CORE:      return "Different core build";
+ 	case REJ_ROM:       return "Different ROM file";
+ 	case REJ_SAV:       return "Different save (.sav) file";
+ 	case REJ_SETTINGS:  return "Different core settings";
+ 	case REJ_RAM_CLEAR: return "Set RAM Clear to $00 or $FF";
+ 	case REJ_CHEATS:    return "Turn cheats off";
+-	case REJ_SYSTEM:    return "Only NTSC/PAL cartridges";
++	case REJ_SYSTEM:    return "This system type is not supported";
+ 	case REJ_DELAY:     return "Delay must be 2-15";
+ 	case REJ_BUSY:      return "Host is busy";
++	case REJ_CHIP:      return "Game chip not supported in netplay";
++	case REJ_OTHER_SYSTEM: return "The other player runs another console";
++	case REJ_NVRAM:     return "Games with NVRAM are not supported yet";
++	case REJ_BIOS:      return "Different BIOS files";
+ 	default:          return "Rejected";
+ 	}
+ }
+ 
++const char *reject_text(System s, uint8_t r)
++{
++	if (s == SYS_ARCADE && r == REJ_ROM)  return "Different ROM set (MRA or zip)";
++	if (s == SYS_ARCADE && r == REJ_CORE) return "Different core version (update both)";
++	if (s == SYS_NEOGEO && r == REJ_ROM)  return "Different ROM set";
++	if (s == SYS_NEOGEO && r == REJ_CORE) return "Different core version (update both)";
++	if (s == SYS_NEOGEO && r == REJ_SYSTEM) return "Neo Geo CD is not supported";
++	if (s == SYS_NEOGEO && r == REJ_SETTINGS) return "Different System Type, Video Mode, BIOS or DIP setting";
++	return reject_text(r);
++}
++
+ uint8_t check_local(const Settings &s, uint8_t rom_region, uint8_t delay)
+ {
+ 	if (delay < 2 || delay > 15) return REJ_DELAY;
+@@ -97,7 +191,37 @@ uint8_t check_local(const Settings &s, uint8_t rom_region, uint8_t delay)
+ 	return REJ_OK;
+ }
+ 
+-// case-insensitive file extension compare (no strcasecmp on Windows)
++uint8_t check_local(const SnesSettings &, uint8_t rom_ok, uint8_t delay)
++{
++	if (delay < 2 || delay > 15) return REJ_DELAY;
++	// Initial WRAM / ARAM (9966, 00FF, 55, FF): every pattern is a fixed function
++	// of the address, so any of them is fine; both sides must match (settings).
++	if (rom_ok) return REJ_CHIP;
++	return REJ_OK;
++}
++
++uint8_t check_local(const GbSettings &s, uint8_t rom_ok, uint8_t delay)
++{
++	if (delay < 2 || delay > 15) return REJ_DELAY;
++	if (s.system == 3 || rom_ok) return REJ_SYSTEM;     // MegaDuck (SPEC.md 11, out of scope)
++	return REJ_OK;
++}
++
++uint8_t check_local_arcade(uint8_t rom_ok, uint8_t delay)
++{
++	if (delay < 2 || delay > 15) return REJ_DELAY;
++	if (rom_ok) return REJ_NVRAM;
++	return REJ_OK;
++}
++
++uint8_t check_local_neogeo(uint8_t rom_ok, uint8_t delay)
++{
++	if (delay < 2 || delay > 15) return REJ_DELAY;
++	if (rom_ok) return REJ_SYSTEM;
++	return REJ_OK;
++}
++
++// case-insensitive file extension compare (Windows has no strcasecmp)
+ static bool ext_is(const char *a, const char *b)
+ {
+ 	for (; *a && *b; a++, b++)
+@@ -145,6 +269,7 @@ struct Writer
+ 	void u8(uint8_t v)   { if (n + 1 > cap) { ok = false; return; } p[n++] = v; }
+ 	void u16(uint16_t v) { u8((uint8_t)v); u8((uint8_t)(v >> 8)); }
+ 	void u32(uint32_t v) { u16((uint16_t)v); u16((uint16_t)(v >> 16)); }
++	void u64(uint64_t v) { u32((uint32_t)v); u32((uint32_t)(v >> 32)); }
+ 	void raw(const uint8_t *s, size_t l) { for (size_t i = 0; i < l; i++) u8(s[i]); }
+ };
+ 
+@@ -154,12 +279,13 @@ struct Reader
+ 	uint8_t u8()   { if (n + 1 > len) { ok = false; return 0; } return p[n++]; }
+ 	uint16_t u16() { uint16_t a = u8(); return (uint16_t)(a | u8() << 8); }
+ 	uint32_t u32() { uint32_t a = u16(); return a | (uint32_t)u16() << 16; }
++	uint64_t u64() { uint64_t a = u32(); return a | (uint64_t)u32() << 32; }
+ 	void raw(uint8_t *d, size_t l) { for (size_t i = 0; i < l; i++) d[i] = u8(); }
+ };
+ 
+ } // namespace
+ 
+-size_t encode(const Packet &p, uint8_t *buf, size_t cap)
++size_t encode(const Packet &p, uint8_t *buf, size_t cap, bool wide)
+ {
+ 	Writer w{buf, cap, 0, true};
+ 	w.u32(PKT_MAGIC);
+@@ -171,9 +297,17 @@ size_t encode(const Packet &p, uint8_t *buf, size_t cap)
+ 	case P_HELLO:
+ 	case P_HELLO_ACK:
+ 		w.u8(p.hello.version);
++		if (p.hello.version >= 2) w.u8(p.hello.system);
+ 		w.raw(p.hello.core_build, 16);
+ 		w.raw(p.hello.rom_md5, 16);
+ 		w.raw(p.hello.sav_md5, 16);
++		if (p.hello.version >= 3)
++		{
++			w.raw(p.hello.rom2_md5, 16);
++			w.raw(p.hello.boot_md5, 16);
++			w.u32(p.hello.rtc_time);
++			if (p.hello.version >= 4) w.u64(p.hello.dip);
++		}
+ 		w.u32(p.hello.settings);
+ 		w.u8(p.hello.delay);
+ 		if (p.type == P_HELLO_ACK)
+@@ -190,7 +324,11 @@ size_t encode(const Packet &p, uint8_t *buf, size_t cap)
+ 		if (p.input.count == 0 || p.input.count > MAX_HISTORY) return 0;
+ 		w.u32(p.input.first_frame);
+ 		w.u8(p.input.count);
+-		w.raw(p.input.joy, p.input.count);
++		for (int i = 0; i < p.input.count; i++)
++		{
++			if (wide) w.u16(p.input.joy[i]);
++			else w.u8((uint8_t)p.input.joy[i]);
++		}
+ 		break;
+ 
+ 	case P_CRC:
+@@ -209,7 +347,7 @@ size_t encode(const Packet &p, uint8_t *buf, size_t cap)
+ 	return w.ok ? w.n : 0;
+ }
+ 
+-bool decode(const uint8_t *buf, size_t len, Packet *p)
++bool decode(const uint8_t *buf, size_t len, Packet *p, bool wide)
+ {
+ 	Reader r{buf, len, 0, true};
+ 	memset(p, 0, sizeof(*p));
+@@ -222,9 +360,17 @@ bool decode(const uint8_t *buf, size_t len, Packet *p)
+ 	case P_HELLO:
+ 	case P_HELLO_ACK:
+ 		p->hello.version = r.u8();
++		p->hello.system = p->hello.version >= 2 ? r.u8() : (uint8_t)SYS_NES;
+ 		r.raw(p->hello.core_build, 16);
+ 		r.raw(p->hello.rom_md5, 16);
+ 		r.raw(p->hello.sav_md5, 16);
++		if (p->hello.version >= 3)
++		{
++			r.raw(p->hello.rom2_md5, 16);
++			r.raw(p->hello.boot_md5, 16);
++			p->hello.rtc_time = r.u32();
++			if (p->hello.version >= 4) p->hello.dip = r.u64();
++		}
+ 		p->hello.settings = r.u32();
+ 		p->hello.delay = r.u8();
+ 		if (p->type == P_HELLO_ACK)
+@@ -241,7 +387,7 @@ bool decode(const uint8_t *buf, size_t len, Packet *p)
+ 		p->input.first_frame = r.u32();
+ 		p->input.count = r.u8();
+ 		if (!r.ok || p->input.count == 0 || p->input.count > MAX_HISTORY) return false;
+-		r.raw(p->input.joy, p->input.count);
++		for (int i = 0; i < p->input.count; i++) p->input.joy[i] = wide ? r.u16() : r.u8();
+ 		break;
+ 
+ 	case P_CRC:
+diff --git a/Core/Netplay/Mister/MnpProto.h b/Core/Netplay/Mister/MnpProto.h
+index 0b1186f6..551b9002 100644
+--- a/Core/Netplay/Mister/MnpProto.h
++++ b/Core/Netplay/Mister/MnpProto.h
+@@ -1,4 +1,4 @@
+-// netplay_proto.h — NES netplay: wire format and mailbox layout (SPEC.md 4, 7)
++// netplay_proto.h — NES, SNES, Game Boy 2P, arcade and Neo Geo netplay: wire format and mailbox layout (SPEC.md 4, 7, 10, 11, 12, 14)
+ //
+ // Pure data handling with no I/O, so it builds and is unit tested on x86.
+ 
+@@ -11,9 +11,21 @@
+ namespace netplay {
+ 
+ // ---------------------------------------------------------------------------
+-// DDR3 mailbox, shared with rtl/netplay.sv
++// The systems. NES keeps protocol version 1 byte for byte (Mesen speaks it);
++// SNES is version 2: a system byte in HELLO and 16-bit input samples. Game Boy
++// 2P is version 3: version 2 plus a second ROM, the boot ROMs and the RTC time
++// in HELLO (SPEC.md 11.5). Arcade (jtframe cores) is version 4: version 3
++// plus the DIP switches (SPEC.md 12.4). Neo Geo speaks version 4 too, with its
++// own system byte (SPEC.md 14).
+ 
+-constexpr uint32_t MB_PHYS       = 0x3C000000;
++enum System : uint8_t { SYS_NES = 0, SYS_SNES = 1, SYS_GB2P = 2, SYS_ARCADE = 3, SYS_GBA = 4,   // SYS_GBA: wireless adapter, not lockstep (SPEC.md 13)
++                        SYS_NEOGEO = 5, SYS_AO486 = 6 };   // SYS_AO486: the network card in a room, not lockstep (SPEC.md 15.4)
++
++// ---------------------------------------------------------------------------
++// DDR3 mailbox, shared with rtl/netplay.sv of each core
++
++constexpr uint32_t MB_PHYS       = 0x3C000000;   // NES, Game Boy 2P (SPEC.md 11.3) and arcade (12.3)
++constexpr uint32_t MB_PHYS_SNES  = 0x3FC00000;   // SNES (SPEC.md 10.3) and Neo Geo (14.3)
+ constexpr uint32_t MB_SIZE       = 0x4000;
+ 
+ constexpr uint32_t MB_MAGIC      = 0x0000;
+@@ -25,6 +37,17 @@ constexpr uint32_t MB_INPUT      = 0x2000;
+ constexpr uint32_t MB_RING       = 256;
+ 
+ constexpr uint64_t MAGIC_VALUE   = 0x313030504E53454EULL;   // "NESNP001"
++constexpr uint64_t MAGIC_SNES    = 0x3130504E53454E53ULL;   // "SNESNP01"
++constexpr uint64_t MAGIC_GB2P    = 0x3130504E50324247ULL;   // "GB2PNP01"
++constexpr uint64_t MAGIC_ARCADE  = 0x3130504E44435241ULL;   // "ARCDNP01"
++constexpr uint64_t MAGIC_NEOGEO  = 0x3130504E47454F4EULL;   // "NEOGNP01"
++
++inline uint32_t mailbox_phys(System s) { return s == SYS_SNES || s == SYS_NEOGEO ? MB_PHYS_SNES : MB_PHYS; }
++inline uint64_t mailbox_magic(System s)
++{
++	return s == SYS_SNES ? MAGIC_SNES : s == SYS_GB2P ? MAGIC_GB2P : s == SYS_ARCADE ? MAGIC_ARCADE
++	     : s == SYS_NEOGEO ? MAGIC_NEOGEO : MAGIC_VALUE;
++}
+ 
+ enum FpgaState : uint8_t { FS_IDLE = 0, FS_ARMED = 1, FS_PRIME = 2, FS_RUN = 3, FS_ERROR = 4 };
+ enum FpgaError : uint8_t { FE_UNDERRUN = 1, FE_CTRL_DROP = 2, FE_RELOAD = 4 };
+@@ -35,6 +58,7 @@ struct Status
+ 	uint8_t  state;
+ 	uint8_t  error;
+ 	uint16_t stalls;
++	bool     ran;      // Neo Geo: the machine has run since the FPGA was loaded (SPEC.md 14.2)
+ };
+ 
+ inline uint32_t ring_off(uint32_t base, uint32_t frame) { return base + (frame & (MB_RING - 1)) * 8; }
+@@ -43,24 +67,41 @@ inline uint32_t ring_off(uint32_t base, uint32_t frame) { return base + (frame &
+ // is not cleared between cores, and a stray word must never arm netplay.
+ constexpr uint32_t CTRL_MAGIC    = 0x4C525443;   // "CTRL"
+ 
+-inline uint64_t ctrl_word(bool enable, bool run, uint8_t session)
++// join: Game Boy 2P only, CTRL[2] = this MiSTer plays gb2 (rumble, SPEC.md 11.3)
++// heartbeat: Neo Geo only, CTRL[31:16], changed all the time while enabled: the
++// core arms only on a moving one and ends a session when it stands (SPEC.md 14.3)
++inline uint64_t ctrl_word(bool enable, bool run, uint8_t session, bool join = false, uint16_t heartbeat = 0)
+ {
+ 	if (!enable) return 0;
+-	return (uint64_t)CTRL_MAGIC << 32 | (uint64_t)session << 8 | (run ? 2u : 0u) | 1u;
++	return (uint64_t)CTRL_MAGIC << 32 | (uint64_t)heartbeat << 16 | (uint64_t)session << 8 | (join ? 4u : 0u) | (run ? 2u : 0u) | 1u;
+ }
+ 
+ // INPUT[f]: both 32-bit halves carry the frame tag and session, so a torn
+ // 64-bit store is never mistaken for a valid entry.
++//   NES, GB2P: {f[15:0], sess[7:0], joy[7:0]}     SNES, arcade: {f[11:0], sess[7:0], joy[11:0]}
++inline bool joy12(System s) { return s == SYS_SNES || s == SYS_ARCADE || s == SYS_NEOGEO; }
++inline uint32_t entry_tag(System s, uint32_t frame, uint8_t session)
++{
++	return joy12(s) ? (frame & 0xFFF) << 20 | (uint32_t)session << 12
++	                     : (frame & 0xFFFF) << 16 | (uint32_t)session << 8;
++}
++inline uint32_t joy_mask(System s) { return joy12(s) ? 0xFFF : 0xFF; }
++
++inline uint64_t input_word(System s, uint32_t frame, uint8_t session, uint16_t p1, uint16_t p2)
++{
++	uint32_t tag = entry_tag(s, frame, session);
++	return (uint64_t)(tag | (p2 & joy_mask(s))) << 32 | (tag | (p1 & joy_mask(s)));
++}
+ inline uint64_t input_word(uint32_t frame, uint8_t session, uint8_t p1, uint8_t p2)
+ {
+-	uint32_t tag = (uint32_t)(frame & 0xFFFF) << 16 | (uint32_t)session << 8;
+-	return (uint64_t)(tag | p2) << 32 | (tag | p1);
++	return input_word(SYS_NES, frame, session, p1, p2);
+ }
+ 
+ // Words that can never decode as valid: tags in the two halves differ.
+ constexpr uint64_t INVALID_WORD  = 0xFFFF000000000000ULL;
+ 
+-bool decode_local(uint64_t w, uint32_t frame, uint8_t session, uint8_t *joy);
++bool decode_local(System s, uint64_t w, uint32_t frame, uint8_t session, uint16_t *joy);
++bool decode_local(uint64_t w, uint32_t frame, uint8_t session, uint8_t *joy);   // NES
+ bool decode_crc(uint64_t w, uint32_t frame, uint32_t *crc);
+ Status decode_status(uint64_t w);
+ 
+@@ -81,7 +122,60 @@ struct Settings
+ };
+ 
+ uint32_t pack_settings(const Settings &s);
+-Settings unpack_settings(uint32_t w);   // Mesen: the peer's settings word
++
++// The Game Boy 2P core's settings that change emulation (SPEC.md 11.5)
++struct GbSettings
++{
++	uint8_t system;        // status [15:14] System: 0 Auto, 1 Gameboy, 2 Gameboy Color, 3 MegaDuck
++	uint8_t mapper;        // status [41:39] Mapper: 0 Auto, 1 WisdomTree, 2 Mani161, 3 MBC1, 4 MBC3
++	uint8_t extra_spr;     // status [44]
++	uint8_t gba_mode;      // status [37] GBC/GBA mode
++	uint8_t fast_boot;     // status [42]
++	uint8_t audio_mode;    // status [43] Accurate / No Pops
++	uint8_t dupe_save;     // status [11] Dupe Save to GB 2
++	uint8_t ext1, ext2;    // extension number of game 1 and 2 (index byte bits 7:6: GBC 0, GB 1, BIN 2):
++	                       // with System Auto the extension picks GBC or DMG mode
++};
++
++uint32_t pack_settings(const GbSettings &s);
++
++// The SNES core's settings that change emulation (SPEC.md 10.4)
++struct SnesSettings
++{
++	uint8_t region;        // status [15:14] Video Region: 0 Auto, 1 NTSC, 2 PAL
++	uint8_t header;        // status [3:1] ROM Header
++	uint8_t blend_off;     // status [16] Pseudo Transparency (changes the picture)
++	uint8_t aclk;          // status [30] Audio Clock
++	uint8_t wram;          // status [22:21] Initial WRAM: 0 9966, 1 00FF, 2 55, 3 FF
++	uint8_t aram;          // status [45:44] Initial ARAM, same values
++	uint8_t gsu_slowrom;   // status [46] SuperFX FastROM, 1 = No
++	uint8_t sufami_swap;   // status [31]
++};
++
++uint32_t pack_settings(const SnesSettings &s);
++
++// The Neo Geo core's settings that change emulation (SPEC.md 14)
++struct NeoSettings
++{
++	uint8_t sys_type;      // status [1] System Type: 0 Console (AES), 1 Arcade (MVS)
++	uint8_t video;         // status [3] Video Mode: 0 NTSC, 1 PAL
++	uint8_t bios_orig;     // status [22] BIOS: 0 UniBIOS, 1 Original
++	uint8_t dips;          // status [9:7] DIP switches (MVS)
++};
++
++uint32_t pack_settings(const NeoSettings &s);
++
++// The other way (the join takes the host's settings): the fields a
++// packed value holds; for Game Boy 2P the extensions too (not settable).
++void unpack_settings(uint32_t v, Settings *s);
++void unpack_settings(uint32_t v, SnesSettings *s);
++void unpack_settings(uint32_t v, GbSettings *s);
++
++// settings_takeable: the join can take the host's packed settings (theirs) in
++// place of its own (ours): they differ, and only in what the OSD sets (NES and
++// SNES: all of it; Game Boy 2P: not the games' extensions). Neo Geo and arcade
++// never (the ROM set and the DIP switches go their own ways).
++bool settings_takeable(System sys, uint32_t ours, uint32_t theirs);
+ 
+ // Why a session cannot start, or 0 if it can. Same codes go into HELLO_ACK.
+ enum Reject : uint8_t
+@@ -97,12 +191,26 @@ enum Reject : uint8_t
+ 	REJ_SYSTEM,        // Dendy, Vs. System, FDS and NSF are not supported in v1
+ 	REJ_DELAY,         // delay outside 2..15
+ 	REJ_BUSY,          // host already has a peer
++	REJ_CHIP,          // SNES: MSU-1, BS-X, a real-time clock or the SPC player
++	REJ_OTHER_SYSTEM,  // the peer runs another console
++	REJ_NVRAM,         // arcade: a game with NVRAM (SPEC.md 12.4)
++	REJ_BIOS,          // Neo Geo: a different BIOS (SPEC.md 14)
+ };
+ 
+ const char *reject_text(uint8_t r);
++// The same, in the words of the system (arcade: a ROM set, not a file)
++const char *reject_text(System s, uint8_t r);
+ 
+ // Checks one side can take part at all (independent of the peer).
+ uint8_t check_local(const Settings &s, uint8_t rom_region, uint8_t delay);
++// SNES: rom_ok 0 = supported, 1 = refused chip (REJ_CHIP)
++uint8_t check_local(const SnesSettings &s, uint8_t rom_ok, uint8_t delay);
++// Game Boy 2P: rom_ok 0 = supported, 1 = MegaDuck (REJ_SYSTEM)
++uint8_t check_local(const GbSettings &s, uint8_t rom_ok, uint8_t delay);
++// Arcade: rom_ok 0 = supported, 1 = the game has NVRAM (REJ_NVRAM)
++uint8_t check_local_arcade(uint8_t rom_ok, uint8_t delay);
++// Neo Geo: rom_ok 0 = a cartridge, 1 = a CD (REJ_SYSTEM)
++uint8_t check_local_neogeo(uint8_t rom_ok, uint8_t delay);
+ 
+ // rom_region from the iNES header: 0 NTSC, 1 PAL, 2 Dendy/multi, 3 Vs. or not iNES.
+ uint8_t rom_region_from_header(const uint8_t *hdr, size_t len, const char *ext);
+@@ -115,7 +223,18 @@ void recording_path(char *out, size_t cap, const char *file, const char *rom);
+ // UDP packets (all little endian)
+ 
+ constexpr uint32_t PKT_MAGIC     = 0x31504E4E;   // "NNP1"
+-constexpr uint8_t  PROTO_VERSION = 1;
++constexpr uint8_t  PROTO_VERSION = 1;            // NES
++constexpr uint8_t  PROTO_VERSION_SNES = 2;       // SNES: HELLO carries the system, inputs are u16
++constexpr uint8_t  PROTO_VERSION_GB2P = 3;       // Game Boy 2P: version 2 + rom2_md5, boot_md5, rtc_time
++constexpr uint8_t  PROTO_VERSION_ARCADE = 4;     // arcade: version 3 + dip
++constexpr uint8_t  PROTO_VERSION_MAX = PROTO_VERSION_ARCADE;
++inline uint8_t proto_version(System s)
++{
++	return s == SYS_SNES ? PROTO_VERSION_SNES : s == SYS_GB2P ? PROTO_VERSION_GB2P
++	     : s == SYS_ARCADE || s == SYS_NEOGEO ? PROTO_VERSION_ARCADE : PROTO_VERSION;
++}
++// 16-bit input samples on the wire (all but NES; arcade uses 12 bits)
++inline bool wide_input(System s) { return s != SYS_NES; }
+ constexpr int      MAX_HISTORY   = 16;            // inputs per INPUT packet
+ constexpr int      MAX_PACKET    = 128;
+ 
+@@ -124,9 +243,14 @@ enum PacketType : uint8_t { P_HELLO = 1, P_HELLO_ACK = 2, P_START = 3, P_INPUT =
+ struct Hello
+ {
+ 	uint8_t  version;
++	uint8_t  system;       // version >= 2 only (otherwise SYS_NES)
+ 	uint8_t  core_build[16];
+ 	uint8_t  rom_md5[16];
+ 	uint8_t  sav_md5[16];
++	uint8_t  rom2_md5[16]; // version >= 3 only: gb2's ROM (the same as rom_md5 for one game)
++	uint8_t  boot_md5[16]; // version >= 3 only: the loaded boot ROMs, zeros for none
++	uint32_t rtc_time;     // version >= 3 only: the cart RTC's start time (the host's counts)
++	uint64_t dip;          // version >= 4 only: the DIP switches (the host's count)
+ 	uint32_t settings;
+ 	uint8_t  delay;
+ 	uint8_t  accept;       // ACK only
+@@ -137,7 +261,7 @@ struct InputRun
+ {
+ 	uint32_t first_frame;
+ 	uint8_t  count;
+-	uint8_t  joy[MAX_HISTORY];
++	uint16_t joy[MAX_HISTORY];   // u8 on the wire for NES, u16 for the others
+ };
+ 
+ struct CrcReport
+@@ -160,10 +284,11 @@ struct Packet
+ };
+ 
+ // Returns the encoded length, or 0 if the packet does not fit.
+-size_t encode(const Packet &p, uint8_t *buf, size_t cap);
++// wide: 16-bit input samples (SNES, Game Boy 2P); NES packets are unchanged.
++size_t encode(const Packet &p, uint8_t *buf, size_t cap, bool wide = false);
+ 
+ // Returns false for anything malformed; never reads past len.
+-bool decode(const uint8_t *buf, size_t len, Packet *p);
++bool decode(const uint8_t *buf, size_t len, Packet *p, bool wide = false);
+ 
+ } // namespace netplay
+ 
+diff --git a/Core/Netplay/Mister/MnpSession.cpp b/Core/Netplay/Mister/MnpSession.cpp
+index 54a5a71c..c82f2164 100644
+--- a/Core/Netplay/Mister/MnpSession.cpp
++++ b/Core/Netplay/Mister/MnpSession.cpp
+@@ -15,8 +15,8 @@ Session::Session(Mode mode, uint8_t delay, Mailbox mb, Transport *net, Recording
+ 	// A replay must use the delay it was recorded with, or every input shifts.
+ 	if (mode_ == M_REPLAY && rec_ && rec_->delay) delay_ = rec_->delay;
+ 	if (mode_ == M_RECORD && rec_) rec_->delay = delay_;
+-	local_.assign(WIN, Slot8{0, 0, false});
+-	remote_.assign(WIN, Slot8{0, 0, false});
++	local_.assign(WIN, Slot16{0, 0, false});
++	remote_.assign(WIN, Slot16{0, 0, false});
+ 	my_crc_.assign(WIN, Slot32{0, 0, false});
+ 	peer_crc_.assign(WIN, Slot32{0, 0, false});
+ }
+@@ -25,6 +25,17 @@ void Session::set_local(const LocalInfo &info)
+ {
+ 	info_ = info;
+ 	have_info_ = true;
++	// Neo Geo: the main thread armed the core (session 0) before the ROM set
++	// loaded; keep it armed until the session has an id (SPEC.md 14.2)
++	if (sys() == SYS_NEOGEO) { ctrl_en_ = true; ctrl_run_ = false; }
++}
++
++void Session::set_ctrl(bool enable, bool run)
++{
++	ctrl_en_ = enable;
++	ctrl_run_ = run;
++	bool neo = sys() == SYS_NEOGEO;
++	mb_.wr(MB_CTRL, ctrl_word(enable, run, sess_, plays_gb2(), neo ? ++hb_ : 0));
+ }
+ 
+ // ---------------------------------------------------------------------------
+@@ -48,7 +59,7 @@ void Session::fail(uint64_t now, uint8_t bye_reason, const char *fmt, ...)
+ 	va_end(ap);
+ 	msg_seq_++;
+ 
+-	if (phase_ >= PH_ARM) mb_.wr(MB_CTRL, ctrl_word(false, false, sess_));
++	if (phase_ >= PH_ARM || ctrl_en_) set_ctrl(false, false);
+ 	if (net_ && phase_ >= PH_HANDSHAKE)
+ 	{
+ 		Packet p {};
+@@ -65,7 +76,7 @@ void Session::fail(uint64_t now, uint8_t bye_reason, const char *fmt, ...)
+ void Session::finish_ok(uint64_t now, const char *text)
+ {
+ 	(void)now;
+-	mb_.wr(MB_CTRL, ctrl_word(false, false, sess_));
++	set_ctrl(false, false);
+ 	say("%s", text);
+ 	phase_ = PH_DONE;
+ }
+@@ -83,40 +94,66 @@ void Session::stop(uint64_t now, const char *why)
+ void Session::send(const Packet &p)
+ {
+ 	uint8_t buf[MAX_PACKET];
+-	size_t n = encode(p, buf, sizeof(buf));
++	size_t n = encode(p, buf, sizeof(buf), wide());
+ 	if (n && net_) net_->send(buf, n);
+ }
+ 
+-void Session::send_hello(uint8_t type, uint8_t accept, uint8_t reason)
++void Session::send_hello(uint8_t type, uint8_t accept, uint8_t reason, uint8_t version)
+ {
+ 	Packet p {};
+ 	p.type = type;
+ 	p.session = sess_;
+-	p.hello.version = PROTO_VERSION;
++	p.hello.version = version ? version : proto_version(sys());
++	p.hello.system = sys();
+ 	memcpy(p.hello.core_build, info_.core_build, 16);
+ 	memcpy(p.hello.rom_md5, info_.rom_md5, 16);
+ 	memcpy(p.hello.sav_md5, info_.sav_md5, 16);
+-	p.hello.settings = pack_settings(info_.settings);
++	memcpy(p.hello.rom2_md5, info_.rom2_md5, 16);
++	memcpy(p.hello.boot_md5, info_.boot_md5, 16);
++	p.hello.rtc_time = info_.rtc_time;
++	p.hello.dip = info_.dip;
++	p.hello.settings = packed_settings();
+ 	p.hello.delay = delay_;
+ 	p.hello.accept = accept;
+ 	p.hello.reason = reason;
+ 	send(p);
+ }
+ 
++uint32_t Session::packed_settings() const
++{
++	switch (sys())
++	{
++	case SYS_SNES: return pack_settings(info_.snes);
++	case SYS_GB2P: return pack_settings(info_.gb);
++	case SYS_ARCADE: return 0;   // the DIP switches are the host's (SPEC.md 12.4)
++	case SYS_NEOGEO: return pack_settings(info_.neo);
++	default:       return pack_settings(info_.settings);
++	}
++}
++
++// Mesen: the peer's core build and settings become ours (its system's
++// settings word unpacked; NES: cheats off as the MiSTer's core forces)
+ void Session::adopt(const Hello &h)
+ {
+ 	if (!adopt_peer_) return;
+ 	memcpy(info_.core_build, h.core_build, 16);
+-	info_.settings = unpack_settings(h.settings);
++	if (sys() == SYS_SNES) unpack_settings(h.settings, &info_.snes);
++	else if (sys() == SYS_NES) { unpack_settings(h.settings, &info_.settings); info_.settings.cheats_off = 1; }
+ }
+ 
+ uint8_t Session::compare_peer(const Hello &h) const
+ {
+-	if (h.version != PROTO_VERSION) return REJ_PROTOCOL;
++	if (h.version < PROTO_VERSION || h.version > PROTO_VERSION_MAX) return REJ_PROTOCOL;
++	uint8_t peer_sys = h.version >= 2 ? h.system : (uint8_t)SYS_NES;
++	if (peer_sys != sys()) return REJ_OTHER_SYSTEM;
++	if (h.version != proto_version(sys())) return REJ_PROTOCOL;
+ 	if (memcmp(h.core_build, info_.core_build, 16)) return REJ_CORE;
+ 	if (memcmp(h.rom_md5, info_.rom_md5, 16)) return REJ_ROM;
++	if (sys() == SYS_GB2P && memcmp(h.rom2_md5, info_.rom2_md5, 16)) return REJ_ROM;
+ 	if (memcmp(h.sav_md5, info_.sav_md5, 16)) return REJ_SAV;
+-	if (h.settings != pack_settings(info_.settings)) return REJ_SETTINGS;
++	if (h.settings != packed_settings()) return REJ_SETTINGS;
++	if (sys() == SYS_GB2P && memcmp(h.boot_md5, info_.boot_md5, 16)) return REJ_SETTINGS;
++	if (sys() == SYS_NEOGEO && memcmp(h.boot_md5, info_.boot_md5, 16)) return REJ_BIOS;
+ 	return REJ_OK;
+ }
+ 
+@@ -124,6 +161,9 @@ uint8_t Session::compare_peer(const Hello &h) const
+ 
+ void Session::step(uint64_t now)
+ {
++	// Neo Geo: a new heartbeat on every step while CTRL is enabled (SPEC.md 14.3)
++	if (sys() == SYS_NEOGEO && ctrl_en_ && phase_ != PH_DONE) set_ctrl(ctrl_en_, ctrl_run_);
++
+ 	// Drain the socket first: handshake and run both depend on it.
+ 	if (net_ && phase_ != PH_DONE && phase_ != PH_WAIT_CORE)
+ 	{
+@@ -131,26 +171,42 @@ void Session::step(uint64_t now)
+ 		Packet p;
+ 		int n;
+ 		while (phase_ != PH_DONE && (n = net_->recv(buf, sizeof(buf))) >= 0)
+-			if (decode(buf, (size_t)n, &p)) handle_packet(now, p);
++			if (decode(buf, (size_t)n, &p, wide())) handle_packet(now, p);
+ 	}
+ 
+ 	switch (phase_)
+ 	{
+ 	case PH_WAIT_CORE:
+-		if (!have_info_ || mb_.rd(MB_MAGIC) != MAGIC_VALUE) break;
++		if (!have_info_ || mb_.rd(MB_MAGIC) != mailbox_magic(sys())) break;
++		if (sys() == SYS_NEOGEO)
++		{
++			// The core was armed before the ROM set loaded and holds the
++			// machine in reset (SPEC.md 14.2). Not armed: it has run, and a
++			// session would start from what the game left behind.
++			if (decode_status(mb_.rd(MB_STATUS)).state != FS_ARMED)
++			{
++				fail(now, 0, "Netplay: load the game again (the core was not held)");
++				break;
++			}
++		}
+ 		// A previous session may have just written CTRL=0: wait until the core
+ 		// has seen it, or a fast re-arm would land before it ever went IDLE.
+-		if (decode_status(mb_.rd(MB_STATUS)).state != FS_IDLE)
++		else if (decode_status(mb_.rd(MB_STATUS)).state != FS_IDLE)
+ 		{
+-			mb_.wr(MB_CTRL, ctrl_word(false, false, 0));
++			set_ctrl(false, false);
+ 			break;
+ 		}
+ 		{
+-			uint8_t r = check_local(info_.settings, info_.rom_region, delay_);
++			uint8_t r = sys() == SYS_SNES ? check_local(info_.snes, info_.rom_region, delay_)
++			          : sys() == SYS_GB2P ? check_local(info_.gb, info_.rom_region, delay_)
++			          : sys() == SYS_ARCADE ? check_local_arcade(info_.rom_region, delay_)
++			          : sys() == SYS_NEOGEO ? check_local_neogeo(info_.rom_region, delay_)
++			                              : check_local(info_.settings, info_.rom_region, delay_);
+ 			if (r != REJ_OK)
+ 			{
+-				// nothing armed yet: no BYE, no CTRL write
+-				say("Netplay: %s", reject_text(r));
++				// nothing armed yet: no BYE, no CTRL write (Neo Geo: the machine goes)
++				if (ctrl_en_) set_ctrl(false, false);
++				say("Netplay: %s", reject_text(sys(), r));
+ 				failed_ = true;
+ 				phase_ = PH_DONE;
+ 				break;
+@@ -184,7 +240,7 @@ void Session::step(uint64_t now)
+ 			reload_req_ = true;
+ 			phase_ = PH_RELOAD;
+ 			t_phase_ = now;
+-			say("Netplay: loading ROM");
++			say(sys() == SYS_ARCADE ? "Netplay: resetting the game" : "Netplay: loading ROM");
+ 		}
+ 		else if (now - t_phase_ > t_.arm_ms)
+ 		{
+@@ -198,7 +254,7 @@ void Session::step(uint64_t now)
+ 	case PH_SETTLE:
+ 		if (now - t_phase_ < t_.settle_ms) break;
+ 		for (uint32_t f = 0; f < delay_; f++)
+-			mb_.wr(ring_off(MB_INPUT, f), input_word(f, sess_, 0, 0));
++			mb_.wr(ring_off(MB_INPUT, f), input_word(sys(), f, sess_, 0, 0));
+ 		input_next_ = delay_;
+ 		if (mode_ == M_HOST || mode_ == M_JOIN)
+ 		{
+@@ -239,13 +295,16 @@ void Session::handle_packet(uint64_t now, const Packet &p)
+ 	{
+ 		if (mode_ == M_HOST && p.type == P_HELLO)
+ 		{
+-			adopt(p.hello);
++			if (p.hello.system == sys()) adopt(p.hello);
+ 			uint8_t r = compare_peer(p.hello);
+ 			if (r == REJ_OK && (p.hello.delay < 2 || p.hello.delay > 15)) r = REJ_DELAY;
+ 			if (r != REJ_OK)
+ 			{
+-				send_hello(P_HELLO_ACK, 0, r);
+-				say("Netplay: player 2 rejected: %s", reject_text(r));
++				// in the peer's own format, so a version 1 peer (NES, Mesen) or
++				// an older build can read why instead of timing out
++				uint8_t v = p.hello.version;
++				send_hello(P_HELLO_ACK, 0, r, v >= PROTO_VERSION && v <= PROTO_VERSION_MAX ? v : 0);
++				say("Netplay: player 2 rejected: %s", reject_text(sys(), r));
+ 				return;
+ 			}
+ 			net_->lock_peer();
+@@ -260,22 +319,33 @@ void Session::handle_packet(uint64_t now, const Packet &p)
+ 			{
+ 				// Mesen: a MiSTer host refuses our core build or settings; take
+ 				// its values and keep saying HELLO, the next one is accepted.
+-				if (adopt_peer_ && (p.hello.reason == REJ_CORE || p.hello.reason == REJ_SETTINGS))
++				if (adopt_peer_ && p.hello.system == sys() && (p.hello.reason == REJ_CORE || p.hello.reason == REJ_SETTINGS))
+ 				{
+ 					adopt(p.hello);
+ 					say("Netplay: using the host's core settings");
+ 					return;
+ 				}
+-				fail(now, 0, "Netplay: host refused: %s", reject_text(p.hello.reason));
++				// the host's own settings come in its answer: take them when the
++				// OSD can set them (the main thread does, and starts again)
++				if (p.hello.reason == REJ_SETTINGS && settings_takeable(sys(), packed_settings(), p.hello.settings))
++				{
++					take_ = true;
++					host_settings_ = p.hello.settings;
++					fail(now, 0, "Netplay: taking the host's settings");
++					return;
++				}
++				fail(now, 0, "Netplay: host refused: %s", reject_text(sys(), p.hello.reason));
+ 				return;
+ 			}
+-			adopt(p.hello);
++			if (p.hello.system == sys()) adopt(p.hello);
+ 			uint8_t r = compare_peer(p.hello);
+-			if (r != REJ_OK) { fail(now, 0, "Netplay: %s", reject_text(r)); return; }
++			if (r != REJ_OK) { fail(now, 0, "Netplay: %s", reject_text(sys(), r)); return; }
+ 			if (p.hello.delay < 2 || p.hello.delay > 15 || p.session == 0) { fail(now, 0, "Netplay: bad reply from host"); return; }
+ 			net_->lock_peer();
+ 			sess_ = p.session;
+ 			delay_ = p.hello.delay;          // the host's delay wins
++			rtc_time_ = p.hello.rtc_time;    // and its clock (Game Boy 2P cart RTC)
++			dip_ = p.hello.dip;              // and its DIP switches (arcade)
+ 			t_rx_ = now;
+ 			arm(now);
+ 		}
+@@ -306,7 +376,7 @@ void Session::handle_packet(uint64_t now, const Packet &p)
+ 			uint32_t f = p.input.first_frame + i;
+ 			if (f < p.input.first_frame) break;       // wrapped: malformed
+ 			if (f < remote_next_ || f >= remote_next_ + WIN) continue;
+-			Slot8 &s = remote_[f % WIN];
++			Slot16 &s = remote_[f % WIN];
+ 			s.f = f; s.v = p.input.joy[i]; s.ok = true;
+ 		}
+ 		while (remote_[remote_next_ % WIN].ok && remote_[remote_next_ % WIN].f == remote_next_)
+@@ -329,6 +399,11 @@ void Session::handle_packet(uint64_t now, const Packet &p)
+ 
+ void Session::arm(uint64_t now)
+ {
++	if (mode_ != M_JOIN) { rtc_time_ = info_.rtc_time; dip_ = info_.dip; }
++	// a replay starts the cart RTC where the recording did
++	if (mode_ == M_REPLAY && rec_ && sys() == SYS_GB2P) rtc_time_ = rec_->rtc_time;
++	if (mode_ == M_REPLAY && rec_ && sys() == SYS_ARCADE) dip_ = rec_->dip;
++	if (mode_ == M_RECORD && rec_) { rec_->rtc_time = rtc_time_; rec_->dip = dip_; }
+ 	for (uint32_t i = 0; i < MB_RING; i++)
+ 	{
+ 		// INVALID_WORD, not 0: a zero CRC word decodes as a valid CRC[0] = 0.
+@@ -336,7 +411,7 @@ void Session::arm(uint64_t now)
+ 		mb_.wr(MB_CRC + i * 8, INVALID_WORD);
+ 		mb_.wr(MB_INPUT + i * 8, INVALID_WORD);
+ 	}
+-	mb_.wr(MB_CTRL, ctrl_word(true, false, sess_));
++	set_ctrl(true, false);
+ 	phase_ = PH_ARM;
+ 	t_phase_ = now;
+ 	say("Netplay: arming core");
+@@ -352,7 +427,7 @@ void Session::reload_done(uint64_t now)
+ 
+ void Session::start_run(uint64_t now)
+ {
+-	mb_.wr(MB_CTRL, ctrl_word(true, true, sess_));
++	set_ctrl(true, true);
+ 	phase_ = PH_RUN;
+ 	t_rx_ = now;
+ 	t_input_ = 0;
+@@ -387,10 +462,10 @@ void Session::run(uint64_t now)
+ 
+ 	// LOCAL[] from the FPGA
+ 	bool fresh = false;
+-	uint8_t joy;
+-	while (decode_local(mb_.rd(ring_off(MB_LOCAL, local_next_)), local_next_, sess_, &joy))
++	uint16_t joy;
++	while (decode_local(sys(), mb_.rd(ring_off(MB_LOCAL, local_next_)), local_next_, sess_, &joy))
+ 	{
+-		Slot8 &s = local_[local_next_ % WIN];
++		Slot16 &s = local_[local_next_ % WIN];
+ 		s.f = local_next_; s.v = joy; s.ok = true;
+ 		if (mode_ == M_RECORD && rec_) rec_->joy.push_back(joy);
+ 		local_next_++;
+@@ -428,7 +503,7 @@ void Session::run(uint64_t now)
+ 		// core has posted LOCAL[k-D], so the 256-entry ring can never overrun.
+ 		uint32_t src = input_next_ - delay_;
+ 		if (src >= local_next_) break;
+-		uint8_t me, other = 0;
++		uint16_t me, other = 0;
+ 
+ 		if (mode_ == M_REPLAY)
+ 		{
+@@ -443,9 +518,9 @@ void Session::run(uint64_t now)
+ 			other = remote_[src % WIN].v;
+ 		}
+ 
+-		uint8_t p1 = (mode_ == M_JOIN) ? other : me;
+-		uint8_t p2 = (mode_ == M_JOIN) ? me : other;
+-		mb_.wr(ring_off(MB_INPUT, input_next_), input_word(input_next_, sess_, p1, p2));
++		uint16_t p1 = (mode_ == M_JOIN) ? other : me;
++		uint16_t p2 = (mode_ == M_JOIN) ? me : other;
++		mb_.wr(ring_off(MB_INPUT, input_next_), input_word(sys(), input_next_, sess_, p1, p2));
+ 		input_next_++;
+ 	}
+ 
+diff --git a/Core/Netplay/Mister/MnpSession.h b/Core/Netplay/Mister/MnpSession.h
+index a7ee6ab7..7b1fccab 100644
+--- a/Core/Netplay/Mister/MnpSession.h
++++ b/Core/Netplay/Mister/MnpSession.h
+@@ -1,4 +1,4 @@
+-// netplay_session.h — NES netplay session engine (SPEC.md 3, 4, 7)
++// netplay_session.h — NES, SNES, Game Boy 2P, arcade and Neo Geo netplay session engine (SPEC.md 3, 4, 7, 10, 11, 12, 14)
+ //
+ // Single-threaded and free of OS calls: the mailbox is a plain pointer and
+ // the network sits behind Transport, so the whole engine runs in the x86
+@@ -46,18 +46,31 @@ enum Phase : uint8_t
+ 
+ struct LocalInfo
+ {
++	System   system = SYS_NES;
+ 	uint8_t  core_build[16];
+ 	uint8_t  rom_md5[16];
+ 	uint8_t  sav_md5[16];
+-	Settings settings;
+-	uint8_t  rom_region;
++	uint8_t  rom2_md5[16];      // Game Boy 2P: gb2's ROM (= rom_md5 for one game)
++	uint8_t  boot_md5[16];      // Game Boy 2P: the loaded boot ROMs, zeros for none
++	uint32_t rtc_time;          // Game Boy 2P: this side's time for the cart RTC
++	uint64_t dip;               // arcade: this side's DIP switches
++	Settings settings;          // NES
++	SnesSettings snes;          // SNES
++	GbSettings gb;              // Game Boy 2P
++	NeoSettings neo;            // Neo Geo (its BIOS files' md5 in boot_md5)
++	uint8_t  rom_region;        // NES: see rom_region_from_header(); SNES: 0 supported, 1 refused chip;
++	                            // Game Boy 2P: 0 supported, 1 MegaDuck; arcade: 0 supported, 1 NVRAM;
++	                            // Neo Geo: 0 a cartridge, 1 a CD
+ };
+ 
+-// Record/replay data: one controller byte and one CRC per frame.
++// Record/replay data: one controller sample and one CRC per frame.
+ struct Recording
+ {
+ 	uint8_t               delay = 0;   // input delay the recording was made with
+-	std::vector<uint8_t>  joy;
++	System                system = SYS_NES;
++	uint32_t              rtc_time = 0;   // Game Boy 2P: the cart RTC's start time
++	uint64_t              dip = 0;        // arcade: the DIP switches
++	std::vector<uint16_t> joy;
+ 	std::vector<uint32_t> crc;
+ };
+ 
+@@ -79,10 +92,6 @@ public:
+ 
+ 	// Call once before the first step(); a new ROM load means a new Session.
+ 	void set_local(const LocalInfo &info);
+-	// Mesen: take the peer's core build and settings words instead of refusing
+-	// a different one (a MiSTer and Mesen never have the same core build).
+-	void set_adopt_peer(bool on) { adopt_peer_ = on; }
+-	const LocalInfo &local() const { return info_; }
+ 
+ 	void step(uint64_t now_ms);
+ 	void stop(uint64_t now_ms, const char *why);   // user or core change
+@@ -101,24 +110,48 @@ public:
+ 	uint16_t stalls()      const { return stalls_; }
+ 	uint8_t  session_id()  const { return sess_; }
+ 	uint8_t  delay()       const { return delay_; }
++	// Game Boy 2P: the cart RTC's start time both sides use (the host's), valid
++	// once the session has armed; the main thread sends it before the reload.
++	uint32_t rtc_time()    const { return rtc_time_; }
++	// Arcade: the DIP switches both sides use (the host's), valid once armed;
++	// the main thread sends them in place of the ROM reload (SPEC.md 12.4).
++	uint64_t dip()         const { return dip_; }
++	// The join was refused for its settings and can take the host's (the main
++	// thread sets them and starts the session again):
++	// true, and the host's packed settings.
++	bool host_settings(uint32_t *out) const { if (take_) *out = host_settings_; return take_; }
++
++	// Mesen: take the peer's core build and settings words instead of refusing
++	// a different one (a MiSTer and Mesen never have the same core build).
++	void set_adopt_peer(bool on) { adopt_peer_ = on; }
++	const LocalInfo &local() const { return info_; }
+ 
+ private:
+ 	static constexpr uint32_t WIN = 1024;   // frames of history kept per stream
+ 
+-	struct Slot8  { uint32_t f; uint8_t  v; bool ok; };
++	struct Slot16 { uint32_t f; uint16_t v; bool ok; };
+ 	struct Slot32 { uint32_t f; uint32_t v; bool ok; };
+ 
+ 	void say(const char *fmt, ...);
+ 	void fail(uint64_t now, uint8_t bye_reason, const char *fmt, ...);
+ 	void finish_ok(uint64_t now, const char *text);
+ 	void send(const Packet &p);
+-	void send_hello(uint8_t type, uint8_t accept, uint8_t reason);
++	void send_hello(uint8_t type, uint8_t accept, uint8_t reason, uint8_t version = 0);
+ 	uint8_t compare_peer(const Hello &h) const;
+ 	void handle_packet(uint64_t now, const Packet &p);
+ 	void arm(uint64_t now);
+ 	void start_run(uint64_t now);
+ 	void run(uint64_t now);
+ 	void put_crc(Slot32 *ring, uint32_t f, uint32_t v, uint64_t now);
++	System sys() const { return info_.system; }
++	bool   wide() const { return wide_input(info_.system); }
++	bool   plays_gb2() const { return info_.system == SYS_GB2P && mode_ == M_JOIN; }
++	uint32_t packed_settings() const;
++	// CTRL. Neo Geo: written with a new heartbeat on every step while enabled,
++	// from the start (the main thread armed the core before the ROM set loaded)
++	void set_ctrl(bool enable, bool run);
++	bool       ctrl_en_ = false, ctrl_run_ = false;
++	uint16_t   hb_ = 0;
+ 
+ 	Mode       mode_;
+ 	uint8_t    delay_;
+@@ -132,11 +165,15 @@ private:
+ 	LocalInfo  info_ {};
+ 	uint8_t    sess_ = 0;
+ 	uint8_t    seed_;
++	uint32_t   rtc_time_ = 0;
++	uint64_t   dip_ = 0;
+ 	bool       failed_ = false;
+-	bool       reload_req_ = false;
+-	bool       peer_started_ = false;
++	bool       take_ = false;           // host_settings()
++	uint32_t   host_settings_ = 0;
+ 	bool       adopt_peer_ = false;
+ 	void       adopt(const Hello &h);
++	bool       reload_req_ = false;
++	bool       peer_started_ = false;
+ 	char       msg_[96] = "Netplay: waiting for core";
+ 	uint32_t   msg_seq_ = 1;
+ 
+@@ -149,7 +186,7 @@ private:
+ 	uint32_t   crc_checked_ = 0;
+ 	uint16_t   stalls_ = 0;
+ 
+-	std::vector<Slot8>  local_, remote_;
++	std::vector<Slot16> local_, remote_;
+ 	std::vector<Slot32> my_crc_, peer_crc_;
+ };
+ 
+-- 
+2.43.0
+

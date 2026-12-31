@@ -1,0 +1,363 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Sat, 05 Dec 2026 17:25:20 +0000
+Subject: [PATCH 31/40] MiSTer netplay: SNES, HDMA set-up, a line's HDMA and
+ IRQs clock for clock as the MiSTer core's in a session
+
+With Mesen's CPU lined up with the core's simulation at the NMI of a Pocky
+& Rocky frame (MNP_CPUDELAY), all 36,558 CPU accesses of that frame now
+land on the core's master clock: the vblank's DMAs, the HDMA set-up, every
+line's HDMA, both IRQs and the HVBJOY wait loops.
+
+- A line's HDMA (rtl/CPU.vhd): the CPU stops at the end of its cycle
+  (HDMA_RUN), the free-running DMA counter takes over at its next count 7
+  (DMA_ACTIVEr; where master clock - 1 is a multiple of 8,
+  MisterPowerOn::HdmaPhase), the HDMA steps at each count 7 after that,
+  and the CPU's own counter (P65_CLK_CNT), which runs on meanwhile with
+  the length of the cycle it waits in, lets it go on at its first wrap
+  after DMA_ACTIVE falls (CPU_ACTIVEr). The fit of the previous commit
+  was off by up to a CPU cycle when the HDMA started on two of the four
+  phases.
+- The frame's HDMA set-up: starts as the core sees VBLANK end (VBLANK_FF
+  at the counter's count 3 or 7, LONG_FALLING_VBLANK_FF at its count 3,
+  HDMA_VBLANK_EDGE in the middle of a CPU cycle, HDMA_INIT_START, HDS_IDLE)
+  and takes as long as a line's HDMA.
+- IRQ: the core's IRQ line falls with its flag, 4 clocks after the H/V
+  match is seen (IRQ_TIME_FF, IRQ_FLAG, P65_IRQ_N), and its 65816 takes it
+  as it is at the end of an instruction's last cycle (P65C816.vhd:
+  GotInterrupt with LAST_CYCLE and CE); Mesen's own sees it 8 clocks after
+  the match and samples it at the start of that cycle.
+
+Super Mario World (600 and 1600 frames), Super Mario Kart (900) and Pocky
+& Rocky's intro (1260) still match the core's simulation on every exact
+and moved frame; the real MiSTer's recordings of Pocky & Rocky, Contra III
+and Street Fighter II Turbo replay as before.
+
+Tests: MNP_CPUDELAY=CLOCK:N (the CPU waits N clocks once, from CLOCK on),
+MNP_BUSLOGCPU=vectors (only the CPU's interrupt vector reads in the log).
+---
+ Core/Netplay/Mister/MisterPowerOn.h   | 11 ++---
+ Core/Netplay/Mister/MisterSnesCrc.cpp |  8 ++++
+ Core/Netplay/Mister/MisterSnesCrc.h   |  7 ++-
+ Core/SNES/InternalRegisters.h         |  6 +++
+ Core/SNES/SnesCpu.cpp                 | 13 +++++-
+ Core/SNES/SnesCpu.h                   |  1 +
+ Core/SNES/SnesDmaController.cpp       | 65 ++++++++++++++++++++-------
+ Core/SNES/SnesDmaController.h         |  1 +
+ Core/SNES/SnesMemoryManager.cpp       | 10 ++++-
+ 9 files changed, 98 insertions(+), 24 deletions(-)
+
+diff --git a/Core/Netplay/Mister/MisterPowerOn.h b/Core/Netplay/Mister/MisterPowerOn.h
+index 5d3416ea..5eb7edcd 100644
+--- a/Core/Netplay/Mister/MisterPowerOn.h
++++ b/Core/Netplay/Mister/MisterPowerOn.h
+@@ -22,11 +22,12 @@ struct MisterPowerOn
+ 	// as the core's own DMA and HDMA do (even: Mesen's master clock moves in
+ 	// steps of two)
+ 	static inline int DmaPhase = 6;
+-	// the same counter as a line's HDMA sees it: it takes the bus where
+-	// (master clock - HdmaPhase) is a multiple of 8, at least 2 clocks after
+-	// the CPU stops (measured against the core's simulation: Pocky & Rocky's
+-	// CPU accesses after each line's HDMA land where the core's do)
+-	static inline int HdmaPhase = 4;
++	// the same counter as a line's HDMA sees it: its count 7 falls where
++	// (master clock - HdmaPhase) is a multiple of 8 (measured against the
++	// core's simulation: each line's HDMA in Pocky & Rocky ends where
++	// (master clock - 2) is a multiple of 8, 1 + 8 clocks a step after a
++	// count 7)
++	static inline int HdmaPhase = 1;
+ 	// the core's auto-joypad poll against Mesen's master clock: where (master
+ 	// clock - JoyPhase) is a multiple of 256 (measured against the core's
+ 	// simulation: Pocky & Rocky's wait for $4212 then ends with the core's)
+diff --git a/Core/Netplay/Mister/MisterSnesCrc.cpp b/Core/Netplay/Mister/MisterSnesCrc.cpp
+index 55aee876..4a80078d 100644
+--- a/Core/Netplay/Mister/MisterSnesCrc.cpp
++++ b/Core/Netplay/Mister/MisterSnesCrc.cpp
+@@ -339,6 +339,12 @@ void MisterSnesCrc::Enable(Sink sink, bool blend)
+ 	_s.dumpFrames = std::move(dumpFrames);
+ 	_s.dumpDir = std::move(dumpDir);
+ 	_busLog = !Env("MNP_BUSLOG").empty();
++	string delay = Env("MNP_CPUDELAY");
++	size_t colon = delay.find(':');
++	if(colon != string::npos) {
++		CpuDelayAt = std::stoull(delay.substr(0, colon));
++		CpuDelay = (uint32_t)std::stoul(delay.substr(colon + 1)) & ~1u;
++	}
+ 	_enabled = true;
+ }
+ 
+@@ -448,6 +454,8 @@ void MisterSnesCrc::BusLog(char kind, uint32_t addr, uint8_t value, uint16_t sca
+ 		if(!_busFile) { _busLog = false; return; }
+ 	}
+ 	if(_s.frame < _bus0 || _s.frame > _bus1) return;
++	static const bool vectorsOnly = Env("MNP_BUSLOGCPU") == "vectors";
++	if(vectorsOnly && !(kind == 'r' && (addr & 0xFFFFE0) == 0x00FFE0)) return;
+ 	if(kind == 'M') {
+ 		fprintf(_busFile, "M %u %u %u %05x %02x %llu\n", _s.frame, scanline, hClock, addr & 0x1FFFF, value, (unsigned long long)masterClock);
+ 	} else if(kind == 'E') {
+diff --git a/Core/Netplay/Mister/MisterSnesCrc.h b/Core/Netplay/Mister/MisterSnesCrc.h
+index 32d78572..1ec330f9 100644
+--- a/Core/Netplay/Mister/MisterSnesCrc.h
++++ b/Core/Netplay/Mister/MisterSnesCrc.h
+@@ -111,6 +111,10 @@ public:
+ 	static void WramWrite(uint32_t offset, uint16_t scanline, uint16_t hClock);
+ 	static void HdmaRead(uint32_t offset, uint16_t scanline, uint16_t hClock);
+ 	static inline bool InHdma = false;   // set by the DMA controller while HDMA runs
++	// Tests (MNP_CPUDELAY=CLOCK:N): the CPU waits N master clocks before its first
++	// cycle from master clock CLOCK on (to line it up with the core's in a trace)
++	static inline uint64_t CpuDelayAt = 0;
++	static inline uint32_t CpuDelay = 0;
+ 	// The WRAM offset of a CPU address, -1 if it is not WRAM
+ 	static int WramOffset(uint32_t addr)
+ 	{
+@@ -132,7 +136,8 @@ public:
+ 	// $4200-$43FF, "M ..." a WRAM write (CPU or DMA, its offset), "P ..." a
+ 	// read of the APU ports (clock: master clocks since power-on)
+ 	static bool BusLogOn() { return _busLog; }
+-	// MNP_BUSLOGCPU (with MNP_BUSLOG): every CPU read and write in the log too
++	// MNP_BUSLOGCPU (with MNP_BUSLOG): every CPU read and write in the log too;
++	// MNP_BUSLOGCPU=vectors: only the CPU's reads of $00FFE0-$00FFFF (interrupts)
+ 	static bool CpuBusLog();
+ 	static void BusLog(char kind, uint32_t addr, uint8_t value, uint16_t scanline, uint16_t hClock, uint64_t masterClock);
+ 
+diff --git a/Core/SNES/InternalRegisters.h b/Core/SNES/InternalRegisters.h
+index a7635525..282faabc 100644
+--- a/Core/SNES/InternalRegisters.h
++++ b/Core/SNES/InternalRegisters.h
+@@ -6,6 +6,7 @@
+ #include "SNES/SnesMemoryManager.h"
+ #include "SNES/InternalRegisterTypes.h"
+ #include "Utilities/ISerializable.h"
++#include "Netplay/Mister/MisterPowerOn.h"
+ 
+ class SnesConsole;
+ class SnesMemoryManager;
+@@ -125,6 +126,11 @@ void InternalRegisters::ProcessIrqCounters()
+ 		_needIrq--;
+ 		if(_needIrq == 1) {
+ 			SetIrqFlag(true);
++			if(_irqFlag && MisterPowerOn::CoreTiming) {
++				//MiSTer netplay: the core's IRQ line falls with its IRQ flag (rtl/CPU.vhd: IRQ_TIME_FF, IRQ_FLAG,
++				//P65_IRQ_N), 4 clocks after the H/V match is seen, not 8
++				_cpu->SetIrqSource(SnesIrqSource::Ppu);
++			}
+ 		} else if(_needIrq == 0) {
+ 			if(_irqFlag) {
+ 				_cpu->SetIrqSource(SnesIrqSource::Ppu);
+diff --git a/Core/SNES/SnesCpu.cpp b/Core/SNES/SnesCpu.cpp
+index 58a1a4ca..85c1a9e8 100644
+--- a/Core/SNES/SnesCpu.cpp
++++ b/Core/SNES/SnesCpu.cpp
+@@ -8,6 +8,8 @@
+ #include "SNES/SnesMemoryManager.h"
+ #include "SNES/SnesDmaController.h"
+ #include "SNES/SnesCpu.Instructions.h"
++#include "Netplay/Mister/MisterPowerOn.h"
++#include "Netplay/Mister/MisterSnesCrc.h"
+ #include "SNES/SnesCpu.Shared.h"
+ #include "Shared/EventType.h"
+ #include "Shared/MemoryOperationType.h"
+@@ -53,7 +55,11 @@ void SnesCpu::CheckForInterrupts()
+ 		_emu->GetCheatManager()->RefreshRamCheats(CpuType::Snes);
+ 		ProcessInterrupt(_state.EmulationMode ? SnesCpu::LegacyNmiVector : SnesCpu::NmiVector, true);
+ 		_emu->ProcessInterrupt<CpuType::Snes>(originalPc, GetProgramAddress(_state.PC), true);
+-	} else if(_state.PrevIrqSource) {
++	} else if(MisterPowerOn::CoreTiming ? (_state.IrqSource != 0 && _coreIrqArmed) : _state.PrevIrqSource) {
++		//MiSTer netplay, a session: the core's 65816 takes the IRQ line as it is at the end of an
++		//instruction's last cycle (rtl/65C816/P65C816.vhd: GotInterrupt latches IRQ_ACTIVE with LAST_CYCLE
++		//and CE), with the I flag as it was during that cycle; Mesen's own takes it as it was at that
++		//cycle's start
+ 		uint32_t originalPc = GetProgramAddress(_state.PC);
+ 		ProcessInterrupt(_state.EmulationMode ? SnesCpu::LegacyIrqVector : SnesCpu::IrqVector, true);
+ 		_emu->ProcessInterrupt<CpuType::Snes>(originalPc, GetProgramAddress(_state.PC), false);
+@@ -121,11 +127,16 @@ void SnesCpu::IdleTakeBranch()
+ void SnesCpu::ProcessCpuCycle()
+ {
+ 	_state.CycleCount++;
++	if(MisterSnesCrc::CpuDelayAt && _memoryManager->GetMasterClock() >= MisterSnesCrc::CpuDelayAt) {
++		MisterSnesCrc::CpuDelayAt = 0;
++		_memoryManager->IncMasterClockBy(MisterSnesCrc::CpuDelay);
++	}
+ 	if(_dmaController->HasPendingTransfer()) {
+ 		_state.IrqLock = _dmaController->ProcessPendingTransfers();
+ 	} else {
+ 		_state.IrqLock = false;
+ 	}
++	_coreIrqArmed = !_state.IrqLock && !CheckFlag(ProcFlags::IrqDisable);
+ 	DetectNmiSignalEdge();
+ }
+ 
+diff --git a/Core/SNES/SnesCpu.h b/Core/SNES/SnesCpu.h
+index 644ee135..d13b3434 100644
+--- a/Core/SNES/SnesCpu.h
++++ b/Core/SNES/SnesCpu.h
+@@ -43,6 +43,7 @@ private:
+ 	SnesCpuState _state = {};
+ 	uint32_t _operand = 0;
+ 	bool _waiOver = true;
++	bool _coreIrqArmed = false;   //MiSTer netplay: I clear and no DMA at the start of the current cycle
+ 
+ 	uint32_t GetProgramAddress(uint16_t addr);
+ 	uint32_t GetDataAddress(uint16_t addr);
+diff --git a/Core/SNES/SnesDmaController.cpp b/Core/SNES/SnesDmaController.cpp
+index c4ce2489..638273e5 100644
+--- a/Core/SNES/SnesDmaController.cpp
++++ b/Core/SNES/SnesDmaController.cpp
+@@ -183,11 +183,20 @@ bool SnesDmaController::InitHdmaChannels()
+ 	}
+ 
+ 	bool needSync = !HasActiveDmaChannel();
+-	if(needSync) {
+-		SyncStartDma();
++	//MiSTer netplay: as long as in the core, as a line's HDMA (ProcessHdmaChannels): a step for each
++	//channel's line counter and indirect address byte, and one to end
++	bool asMister = MisterPowerOn::CoreTiming && needSync;
++	uint64_t hdmaStart = _memoryManager->GetMasterClock();
++	if(asMister) {
++		uint32_t takeOver = 1 + ((MisterPowerOn::HdmaPhase - (int)((hdmaStart + 1) & 7)) & 7);
++		_memoryManager->IncMasterClockBy(takeOver + 1 + 8);
++	} else {
++		if(needSync) {
++			SyncStartDma();
++		}
++		_dmaClockCounter += 8;
++		_memoryManager->IncMasterClock8();
+ 	}
+-	_dmaClockCounter += 8;
+-	_memoryManager->IncMasterClock8();
+ 
+ 	for(int i = 0; i < 8; i++) {
+ 		DmaChannelConfig& ch = _state.Channel[i];
+@@ -228,7 +237,9 @@ bool SnesDmaController::InitHdmaChannels()
+ 		}
+ 	}
+ 
+-	if(needSync) {
++	if(asMister) {
++		ResumeCpuAsMister(hdmaStart);
++	} else if(needSync) {
+ 		SyncEndDma();
+ 	}
+ 
+@@ -236,6 +247,16 @@ bool SnesDmaController::InitHdmaChannels()
+ 	return true;
+ }
+ 
++// MiSTer netplay: the core's CPU clock counter (rtl/CPU.vhd, P65_CLK_CNT) runs on through an HDMA with
++// the length of the cycle the CPU waits in; the CPU goes on at its first wrap after DMA_ACTIVE falls
++void SnesDmaController::ResumeCpuAsMister(uint64_t cpuStop)
++{
++	uint8_t cpuSpeed = _memoryManager->GetCpuSpeed();
++	uint64_t elapsed = _memoryManager->GetMasterClock() - cpuStop;
++	uint64_t cycles = (elapsed + 1 + cpuSpeed - 1) / cpuSpeed;
++	_memoryManager->IncMasterClockBy((uint32_t)(cpuStop + cycles * cpuSpeed - _memoryManager->GetMasterClock()));
++}
++
+ void SnesDmaController::RunHdmaTransfer(DmaChannelConfig& channel)
+ {
+ 	const uint8_t* transferOffsets = _transferOffset[channel.TransferMode];
+@@ -304,11 +325,13 @@ bool SnesDmaController::ProcessHdmaChannels()
+ 	struct HdmaEnd { SnesMemoryManager* m; ~HdmaEnd() { if(MisterSnesCrc::BusLogOn()) MisterSnesCrc::BusLog('D', 0, 0, 0, m->GetHClock(), m->GetMasterClock()); } } hdmaEnd { _memoryManager };
+ 
+ 	bool needSync = !HasActiveDmaChannel();
+-	//MiSTer netplay: a line's HDMA as long as in the MiSTer SNES core (rtl/CPU.vhd, HDS_*): nothing at all
+-	//when every channel has ended for this frame (HDMA_EN); else the CPU stops, the 8-clock DMA counter
+-	//takes the bus 2..8 clocks later (DMA_ACTIVEr at its count 7, MisterPowerOn::HdmaPhase), then an 8-clock
+-	//step for each byte moved, each channel's line counter, each indirect address byte, and one to end
+-	//(HDS_INIT_END); the CPU goes on on its own cycle grid at least 2 clocks after that
++	//MiSTer netplay: a line's HDMA as long as in the MiSTer SNES core (rtl/CPU.vhd): nothing at all when
++	//every channel has ended for this frame (HDMA_EN); else the CPU stops at the end of its cycle (HDMA_RUN,
++	//DMA_ACTIVE), the free-running 8-clock DMA counter takes over at its next count 7 (DMA_ACTIVEr,
++	//MisterPowerOn::HdmaPhase), then the HDMA moves on at each count 7 after that (INT_CLKF_CE, HDS_*): a
++	//step for each byte moved, each channel's line counter, each indirect address byte, and one to end. The
++	//CPU's own clock counter (P65_CLK_CNT) runs on meanwhile with the length of the cycle it waits in, and
++	//the CPU goes on at its first wrap after DMA_ACTIVE falls (CPU_ACTIVEr)
+ 	bool asMister = MisterPowerOn::CoreTiming && needSync;
+ 	uint64_t hdmaStart = _memoryManager->GetMasterClock();
+ 	if(asMister) {
+@@ -316,8 +339,8 @@ bool SnesDmaController::ProcessHdmaChannels()
+ 			UpdateNeedToProcessFlag();
+ 			return false;
+ 		}
+-		uint32_t align = 2 + ((MisterPowerOn::HdmaPhase - (int)((hdmaStart + 2) & 7)) & 7);
+-		_memoryManager->IncMasterClockBy(align + 8);
++		uint32_t takeOver = 1 + ((MisterPowerOn::HdmaPhase - (int)((hdmaStart + 1) & 7)) & 7);
++		_memoryManager->IncMasterClockBy(takeOver + 1 + 8);
+ 	} else {
+ 		if(needSync) {
+ 			SyncStartDma();
+@@ -407,10 +430,7 @@ bool SnesDmaController::ProcessHdmaChannels()
+ 	}
+ 
+ 	if(asMister) {
+-		uint8_t cpuSpeed = _memoryManager->GetCpuSpeed();
+-		uint64_t elapsed = _memoryManager->GetMasterClock() - hdmaStart;
+-		uint64_t cycles = (elapsed + 2 + cpuSpeed - 1) / cpuSpeed;
+-		_memoryManager->IncMasterClockBy((uint32_t)(hdmaStart + cycles * cpuSpeed - _memoryManager->GetMasterClock()));
++		ResumeCpuAsMister(hdmaStart);
+ 	} else if(needSync) {
+ 		//If we ran a HDMA transfer, sync
+ 		SyncEndDma();
+@@ -473,6 +493,15 @@ bool SnesDmaController::HasRunningHdmaChannel()
+ 
+ void SnesDmaController::BeginHdmaInit()
+ {
++	if(MisterPowerOn::CoreTiming) {
++		//MiSTer netplay: the frame's HDMA set-up starts as in the core (rtl/CPU.vhd: HDMA_VBLANK_EDGE,
++		//HDMA_INIT_START, HDS_IDLE), as a line's HDMA does (BeginHdmaTransferAsMister); called when the
++		//CPU first sees VBLANK's end (SnesMemoryManager)
++		_hdmaInitPending = true;
++		_coreHdmaWait = 2;
++		UpdateNeedToProcessFlag();
++		return;
++	}
+ 	_dmaStartDelay = true;
+ 	_hdmaInitPending = true;
+ 	UpdateNeedToProcessFlag();
+@@ -496,6 +525,10 @@ bool SnesDmaController::ProcessPendingTransfers()
+ 		}
+ 		return ProcessHdmaChannels();
+ 	} else if(_hdmaInitPending) {
++		if(_coreHdmaWait > 0) {
++			_coreHdmaWait--;
++			return false;
++		}
+ 		return InitHdmaChannels();
+ 	} else if(_dmaPending) {
+ 		_dmaPending = false;
+diff --git a/Core/SNES/SnesDmaController.h b/Core/SNES/SnesDmaController.h
+index 3f43f470..b10b81a2 100644
+--- a/Core/SNES/SnesDmaController.h
++++ b/Core/SNES/SnesDmaController.h
+@@ -30,6 +30,7 @@ private:
+ 	void RunDma(DmaChannelConfig& channel);
+ 	void RunDmaAsMister();
+ 	bool HasRunningHdmaChannel();
++	void ResumeCpuAsMister(uint64_t cpuStop);
+ 
+ 	void RunHdmaTransfer(DmaChannelConfig& channel);
+ 	bool ProcessHdmaChannels();
+diff --git a/Core/SNES/SnesMemoryManager.cpp b/Core/SNES/SnesMemoryManager.cpp
+index e83320b3..35f5d7d7 100644
+--- a/Core/SNES/SnesMemoryManager.cpp
++++ b/Core/SNES/SnesMemoryManager.cpp
+@@ -268,7 +268,15 @@ void SnesMemoryManager::ProcessEvent()
+ 				_dramRefreshPosition = 538 - (_masterClock & 0x07);
+ 				if(_ppu->GetScanline() == 0) {
+ 					_nextEvent = SnesEventType::HdmaInit;
+-					_nextEventClock = 12 + (_masterClock & 0x07);
++					if(MisterPowerOn::CoreTiming) {
++						//MiSTer netplay: where the core's CPU first sees VBLANK's end (rtl/CPU.vhd): VBLANK falls with
++						//the line, VBLANK_FF takes it at the DMA counter's next count 3 or 7 (CLK4_CE_R),
++						//LONG_FALLING_VBLANK_FF at its next count 3 after that (CLK8_CE_F); a CPU cycle sees it in
++						//its middle (HDMA_VBLANK_EDGE at INT_CLKR_CE) if it starts at least 1 clock before that
++						_nextEventClock = ((_masterClock - MisterPowerOn::HdmaPhase) & 0x04) ? 12 : 8;
++					} else {
++						_nextEventClock = 12 + (_masterClock & 0x07);
++					}
+ 				} else {
+ 					_nextEvent = SnesEventType::DramRefresh;
+ 					_nextEventClock = _dramRefreshPosition;
+-- 
+2.43.0
+

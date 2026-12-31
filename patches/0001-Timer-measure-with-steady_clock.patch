@@ -1,0 +1,48 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Sun, 01 Nov 2026 20:24:53 +0000
+Subject: [PATCH 01/13] Timer: measure with steady_clock
+
+high_resolution_clock is the system clock in libstdc++, which can jump when the
+time is synchronised. The frame
+limiter then slept for seconds. steady_clock never goes backwards.
+---
+ Utilities/Timer.cpp | 4 ++--
+ Utilities/Timer.h   | 2 +-
+ 2 files changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/Utilities/Timer.cpp b/Utilities/Timer.cpp
+index bf6fb41b..f86150d6 100644
+--- a/Utilities/Timer.cpp
++++ b/Utilities/Timer.cpp
+@@ -13,12 +13,12 @@ Timer::Timer()
+ 
+ void Timer::Reset()
+ {
+-	_start = high_resolution_clock::now();
++	_start = steady_clock::now();
+ }
+ 
+ double Timer::GetElapsedMS() const
+ {
+-	high_resolution_clock::time_point end = high_resolution_clock::now();
++	steady_clock::time_point end = steady_clock::now();
+ 	duration<double> span = duration_cast<duration<double>>(end - _start);
+ 	return span.count() * 1000.0;
+ }
+diff --git a/Utilities/Timer.h b/Utilities/Timer.h
+index a0e92135..0442d78e 100644
+--- a/Utilities/Timer.h
++++ b/Utilities/Timer.h
+@@ -6,7 +6,7 @@ using namespace std::chrono;
+ class Timer
+ {
+ private:
+-	high_resolution_clock::time_point _start;
++	steady_clock::time_point _start;
+ 
+ public:
+ 	Timer();
+-- 
+2.43.0
+

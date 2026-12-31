@@ -1,0 +1,104 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Sat, 05 Dec 2026 13:17:43 +0000
+Subject: [PATCH 23/40] MiSTer netplay: SNES, the auto-joypad read as the
+ MiSTer core's during a session
+
+The core (rtl/CPU.vhd JOY_POLL_RUN) starts the auto-joypad read whenever it
+is enabled during VBlank and has not run in that VBlank, at its next
+256-clock poll, and reads on to the end when it is disabled. Mesen reads
+only when it is enabled at VBlank's start. Pocky & Rocky enables it late in
+its NMI handler and then waits for $4212: on the core it waits about three
+lines, in Mesen it did not wait (the core's simulation, frame 509 of the
+intro). Done while MisterPowerOn::CoreTiming (a session, the solo test);
+MNP_MESENTIMING gives the solo test Mesen's own DMA and auto-read timing.
+---
+ Core/Netplay/Mister/MisterNetplay.cpp |  2 +-
+ Core/SNES/InternalRegisters.cpp       | 17 ++++++++++++++++-
+ Core/SNES/InternalRegisters.h         |  1 +
+ 3 files changed, 18 insertions(+), 2 deletions(-)
+
+diff --git a/Core/Netplay/Mister/MisterNetplay.cpp b/Core/Netplay/Mister/MisterNetplay.cpp
+index 1e0a29e3..73b8ea47 100644
+--- a/Core/Netplay/Mister/MisterNetplay.cpp
++++ b/Core/Netplay/Mister/MisterNetplay.cpp
+@@ -154,7 +154,7 @@ MisterNetplay::MisterNetplay(Emulator* emu) : _emu(emu)
+ 		string crcLog = GetEnv("MNP_CRCLOG");
+ 		if(!crcLog.empty()) {
+ 			_crcLog = OpenWrite(crcLog);
+-			MisterPowerOn::CoreTiming = true;   // as a session
++			MisterPowerOn::CoreTiming = GetEnv("MNP_MESENTIMING").empty();   // as a session (MNP_MESENTIMING: Mesen's own DMA timing)
+ 			MisterSnesCrc::SetDump(GetEnv("MNP_CRCDUMP"));
+ 			MisterSnesCrc::Enable([this](uint32_t f, uint32_t c, uint32_t r, const vector<vector<uint32_t>>& m) { FrameCrc(f, c, r, m); }, !GetEnv("MNP_BLEND").empty());
+ 		}
+diff --git a/Core/SNES/InternalRegisters.cpp b/Core/SNES/InternalRegisters.cpp
+index c914b86e..c52c73fe 100644
+--- a/Core/SNES/InternalRegisters.cpp
++++ b/Core/SNES/InternalRegisters.cpp
+@@ -10,6 +10,7 @@
+ #include "Shared/Emulator.h"
+ #include "Utilities/Serializer.h"
+ #include "Utilities/HexUtilities.h"
++#include "Netplay/Mister/MisterPowerOn.h"
+ 
+ InternalRegisters::InternalRegisters()
+ {
+@@ -57,6 +58,7 @@ void InternalRegisters::SetAutoJoypadReadClock()
+ 	_autoReadClockStart = rangeStart + ((rangeStart & 0xFF) ? (256 - (rangeStart & 0xFF)) : 0) - 128;
+ 	_autoReadNextClock = _autoReadClockStart;
+ 	_autoReadDisabled = false;
++	_autoReadThisVblank = false;
+ }
+ 
+ void InternalRegisters::ProcessAutoJoypad()
+@@ -94,6 +96,7 @@ void InternalRegisters::ProcessAutoJoypad()
+ 				} else {
+ 					//Set the active flag, reset the registers to 0 (only if auto-read is enabled)
+ 					_autoReadActive = true;
++					_autoReadThisVblank = true;
+ 
+ 					_state.ControllerData[0] = 0;
+ 					_state.ControllerData[1] = 0;
+@@ -108,7 +111,8 @@ void InternalRegisters::ProcessAutoJoypad()
+ 				break;
+ 
+ 			default:
+-				if(!_state.EnableAutoJoypadRead) {
++				if(!_state.EnableAutoJoypadRead && !MisterPowerOn::CoreTiming) {
++					//(MiSTer netplay: the MiSTer core reads on to the end)
+ 					//Disable auto-read for the rest of the frame
+ 					step = 34;
+ 				} else if((step & 0x01) == 1) {
+@@ -307,6 +311,17 @@ void InternalRegisters::Write(uint16_t addr, uint8_t value)
+ 				}
+ 			}
+ 
++			if(MisterPowerOn::CoreTiming && autoRead && !_state.EnableAutoJoypadRead && !_autoReadThisVblank && _autoReadDisabled
++			   && _ppu->GetScanline() >= _ppu->GetVblankStart()) {
++				//MiSTer netplay: the MiSTer SNES core (rtl/CPU.vhd JOY_POLL_RUN) starts the auto-read whenever
++				//it is enabled during VBlank and has not run in it, not only at VBlank's start: at its next
++				//256-clock poll (a game that enables it late and waits for $4212 waits that long there too)
++				uint64_t now = _console->GetMasterClock();
++				_autoReadClockStart = now + 1 + ((128 - (now + 1)) & 0xFF);
++				_autoReadNextClock = _autoReadClockStart;
++				_autoReadDisabled = false;
++			}
++
+ 			_state.EnableVerticalIrq = (value & 0x20) != 0;
+ 			_state.EnableHorizontalIrq = (value & 0x10) != 0;
+ 			_state.EnableAutoJoypadRead = autoRead;
+diff --git a/Core/SNES/InternalRegisters.h b/Core/SNES/InternalRegisters.h
+index 956c7e3a..3ec36917 100644
+--- a/Core/SNES/InternalRegisters.h
++++ b/Core/SNES/InternalRegisters.h
+@@ -37,6 +37,7 @@ private:
+ 	uint64_t _autoReadNextClock = 0;
+ 	bool _autoReadActive = false;
+ 	bool _autoReadDisabled = true;
++	bool _autoReadThisVblank = false;   //MiSTer netplay: an auto-read ran (or runs) in this VBlank
+ 	uint8_t _autoReadPort1Value = 0;
+ 	uint8_t _autoReadPort2Value = 0;
+ 
+-- 
+2.43.0
+

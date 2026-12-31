@@ -1,0 +1,40 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Tue, 29 Dec 2026 19:43:57 +0000
+Subject: [PATCH 42/42] MiSTer netplay: Satellaview, a program's fast channels
+ come faster on either stream, as the MiSTer's Main
+
+The Zelda world reads its live channel, $3F4F, on stream 1, which kept the
+broadcast's pace of 200 frames a second: a packet of 3-10 frames came 20-60
+times a second. Now the game has a new one every frame.
+---
+ Core/SNES/Coprocessors/BSX/BsxSatellaview.cpp | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/Core/SNES/Coprocessors/BSX/BsxSatellaview.cpp b/Core/SNES/Coprocessors/BSX/BsxSatellaview.cpp
+index 855bd57a..3ae5eda8 100644
+--- a/Core/SNES/Coprocessors/BSX/BsxSatellaview.cpp
++++ b/Core/SNES/Coprocessors/BSX/BsxSatellaview.cpp
+@@ -102,7 +102,9 @@ void BsxSatellaview::Write(uint32_t addr, uint8_t value)
+ // its sound handshake before a downloaded program started ($FE to the APU,
+ // waiting for $BBAA at $80:BC99: the paper, articles, magazines, news after
+ // "Receive program?" with a returning player's save), at 200 it starts every
+-// time; a running program's fast channels on stream 2 ($3000-$3FFE) faster.
++// time; a running program's fast channels ($3000-$3FFE) faster, on either
++// stream: the Zelda world reads its live channel, $3F4F, on stream 1, and at
++// 200 a packet of 3-10 frames came 20-60 times a second.
+ void BsxSatellaview::ProcessNetplayClocks()
+ {
+ 	uint64_t now = _memoryManager->GetMasterClock();
+@@ -112,7 +114,7 @@ void BsxSatellaview::ProcessNetplayClocks()
+ 			continue;
+ 		}
+ 		uint16_t ch = _stream[s].GetChannel();
+-		uint32_t perSecond = s == 1 && ch >= 0x3000 && ch <= 0x3FFE ? 4000 : 200;
++		uint32_t perSecond = ch >= 0x3000 && ch <= 0x3FFE ? 4000 : 200;
+ 		uint64_t clocksPerFrame = _console->GetMasterClockRate() / perSecond;
+ 		if(_streamClock[s] > now) _streamClock[s] = now;
+ 		uint64_t gap = now - _streamClock[s];
+-- 
+2.43.0
+

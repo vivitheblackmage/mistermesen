@@ -1,0 +1,2455 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Sun, 01 Nov 2026 20:24:53 +0000
+Subject: [PATCH 02/13] Netplay with MiSTer: NES lockstep netplay compatible
+ with the MiSTer NES netplay core
+
+Core/Netplay/Mister speaks the MiSTer NES netplay protocol (UDP, lobby server
+with hole punching and relay fallback). Mesen takes the part of the MiSTer
+core's netplay module: at the start of VBlank (input scanline 241) it posts the
+local controller and applies the combined input of both players to ports 1 and
+2, waiting when it has not arrived. A session starts with a power cycle with
+the peer's power-on settings (RAM $00/$FF, NTSC/PAL, no random power-on
+state, no run-ahead). The session engine and packet format are a copy of the
+MiSTer's, extended to take the peer's core build and settings words. No CRCs are
+sent, so there is no per-frame checksum.
+
+Started with MESEN_NETPLAY="mode=host|join;server=...;key=...;name=...;delay=..."
+or through the MisterNetplay* exports. Test hooks: MNP_TESTPAD (generated pad
+input), MNP_TESTLOG (per frame: inputs, a hash of the CPU RAM, timing),
+MNP_QUIET (no OSD messages).
+---
+ Core/Netplay/Mister/MisterNetplay.cpp  | 467 ++++++++++++++++++++++++
+ Core/Netplay/Mister/MisterNetplay.h    | 101 +++++
+ Core/Netplay/Mister/MnpMd5.cpp         | 102 ++++++
+ Core/Netplay/Mister/MnpMd5.h           |  28 ++
+ Core/Netplay/Mister/MnpProto.cpp       | 264 ++++++++++++++
+ Core/Netplay/Mister/MnpProto.h         | 170 +++++++++
+ Core/Netplay/Mister/MnpSession.cpp     | 486 +++++++++++++++++++++++++
+ Core/Netplay/Mister/MnpSession.h       | 158 ++++++++
+ Core/Netplay/Mister/MnpUdp.cpp         | 403 ++++++++++++++++++++
+ Core/Netplay/Mister/MnpUdp.h           |  92 +++++
+ InteropDLL/EmuApiWrapper.cpp           |   4 +
+ InteropDLL/MisterNetplayApiWrapper.cpp |  42 +++
+ 12 files changed, 2317 insertions(+)
+ create mode 100644 Core/Netplay/Mister/MisterNetplay.cpp
+ create mode 100644 Core/Netplay/Mister/MisterNetplay.h
+ create mode 100644 Core/Netplay/Mister/MnpMd5.cpp
+ create mode 100644 Core/Netplay/Mister/MnpMd5.h
+ create mode 100644 Core/Netplay/Mister/MnpProto.cpp
+ create mode 100644 Core/Netplay/Mister/MnpProto.h
+ create mode 100644 Core/Netplay/Mister/MnpSession.cpp
+ create mode 100644 Core/Netplay/Mister/MnpSession.h
+ create mode 100644 Core/Netplay/Mister/MnpUdp.cpp
+ create mode 100644 Core/Netplay/Mister/MnpUdp.h
+ create mode 100644 InteropDLL/MisterNetplayApiWrapper.cpp
+
+diff --git a/Core/Netplay/Mister/MisterNetplay.cpp b/Core/Netplay/Mister/MisterNetplay.cpp
+new file mode 100644
+index 00000000..53771ee0
+--- /dev/null
++++ b/Core/Netplay/Mister/MisterNetplay.cpp
+@@ -0,0 +1,467 @@
++#include "pch.h"
++#include "Netplay/Mister/MisterNetplay.h"
++#include "Netplay/Mister/MnpMd5.h"
++#include "Shared/Emulator.h"
++#include "Shared/EmuSettings.h"
++#include "Shared/BaseControlDevice.h"
++#include "Shared/MessageManager.h"
++#include "Shared/NotificationManager.h"
++#include "Shared/Interfaces/IConsole.h"
++#include "NES/Input/NesController.h"
++#include "Utilities/FolderUtilities.h"
++#include "Utilities/VirtualFile.h"
++#include <stdio.h>
++#include <stdlib.h>
++#include <random>
++
++using namespace netplay;
++
++static shared_ptr<MisterNetplay> _instance;
++static MisterNetplayConfig _autoCfg;
++static bool _autoStart = false;
++
++// "key=value;key=value": MESEN_NETPLAY, for headless tests and scripted starts
++static bool ParseConfig(const string& s, MisterNetplayConfig& c)
++{
++	size_t pos = 0;
++	bool any = false;
++	while(pos < s.size()) {
++		size_t end = s.find(';', pos);
++		if(end == string::npos) end = s.size();
++		string kv = s.substr(pos, end - pos);
++		pos = end + 1;
++		size_t eq = kv.find('=');
++		if(eq == string::npos) continue;
++		string k = kv.substr(0, eq), v = kv.substr(eq + 1);
++		any = true;
++		if(k == "mode") c.host = v != "join";
++		else if(k == "peer") c.peer = v;
++		else if(k == "port") c.port = (uint16_t)atoi(v.c_str());
++		else if(k == "server") c.server = v;
++		else if(k == "key") c.key = v;
++		else if(k == "name") c.name = v;
++		else if(k == "direct") c.direct = !(v == "no" || v == "0" || v == "off");
++		else if(k == "room") c.room = v;
++		else if(k == "delay") c.delay = (uint8_t)atoi(v.c_str());
++	}
++	return any;
++}
++
++void MisterNetplay::Init(Emulator* emu)
++{
++	if(_instance) return;
++	_instance = std::make_shared<MisterNetplay>(emu);
++	emu->GetNotificationManager()->RegisterNotificationListener(_instance);
++	const char* env = getenv("MESEN_NETPLAY");
++	if(env && ParseConfig(env, _autoCfg)) _autoStart = true;
++}
++
++shared_ptr<MisterNetplay> MisterNetplay::Get()
++{
++	return _instance;
++}
++
++void MisterNetplay::Shutdown()
++{
++	if(_instance) _instance->Stop();
++	_instance.reset();
++}
++
++MisterNetplay::MisterNetplay(Emulator* emu) : _emu(emu)
++{
++	if(const char* p = getenv("MNP_TESTPAD")) _testPadSeed = (uint32_t)strtoul(p, nullptr, 10) | 1;
++	if(const char* l = getenv("MNP_TESTLOG")) _testLog = fopen(l, "w");
++}
++
++MisterNetplay::~MisterNetplay()
++{
++	// at program exit the emulator may be gone already: only end the thread
++	_quit = true;
++	if(_thread.joinable()) _thread.join();
++	if(_testLog) fclose(_testLog);
++}
++
++void MisterNetplay::Message(const string& text)
++{
++	{
++		std::lock_guard<std::mutex> g(_msgLock);
++		_status = text;
++	}
++	if(!getenv("MNP_QUIET")) MessageManager::DisplayMessage("Netplay", text);
++	if(_testLog) { fprintf(_testLog, "# %llu %s\n", (unsigned long long)now_ms(), text.c_str()); fflush(_testLog); }
++}
++
++string MisterNetplay::GetStatus()
++{
++	std::lock_guard<std::mutex> g(_msgLock);
++	return _status;
++}
++
++void MisterNetplay::ProcessNotification(ConsoleNotificationType type, void* parameter)
++{
++	if(type != ConsoleNotificationType::GameLoaded) return;
++	if(_testLog) { fprintf(_testLog, "# notify GameLoaded running=%d console=%p\n", (int)_running.load(), (void*)_emu->GetConsole().get()); fflush(_testLog); }
++	if(_running) {
++		// a new console after our power cycle (or any reload): the input
++		// provider belongs to the console, register it again
++		_emu->RegisterInputProvider(this);
++	} else if(_autoStart) {
++		_autoStart = false;
++		Start(_autoCfg);
++	}
++}
++
++// --------------------------------------------------------------- the local game
++
++bool MisterNetplay::LocalInfo(netplay::LocalInfo* li, string* game)
++{
++	if(_emu->GetConsoleType() != ConsoleType::Nes) return false;
++	RomInfo& rom = _emu->GetRomInfo();
++	vector<uint8_t> data;
++	VirtualFile file = rom.RomFile;
++	if(!file.ReadFile(data) || data.size() < 16) return false;
++
++	*li = netplay::LocalInfo {};
++	Md5 m;
++	m.Update(data.data(), data.size());
++	m.Final(li->rom_md5);
++
++	string name = file.GetFileName();
++	size_t dot = name.rfind('.');
++	string ext = dot == string::npos ? "" : name.substr(dot + 1);
++	*game = dot == string::npos ? name : name.substr(0, dot);
++	li->rom_region = rom_region_from_header(data.data(), 16, ext.c_str());
++
++	// battery save: Mesen keeps it as Saves/<rom name>.sav, the same raw RAM as the MiSTer's .sav
++	string sav = FolderUtilities::CombinePath(FolderUtilities::GetSaveFolder(), *game + ".sav");
++	if(!Md5::OfFile(sav, li->sav_md5)) memset(li->sav_md5, 0, 16);
++
++	// Until the peer's values are taken over: what a MiSTer with NTSC and RAM Clear $00 sends
++	memcpy(li->core_build, "Mesen", 5);
++	li->settings.sys_type = 1;
++	li->settings.ram_clear = 1;
++	li->settings.cheats_off = 1;
++	return true;
++}
++
++bool MisterNetplay::Start(const MisterNetplayConfig& cfg)
++{
++	Stop();
++	netplay::LocalInfo li;
++	string game;
++	if(!LocalInfo(&li, &game)) {
++		Message("Netplay: load an NES game first");
++		return false;
++	}
++	_cfg = cfg;
++	if(_cfg.delay < 2 || _cfg.delay > 15) _cfg.delay = 4;
++	{
++		std::lock_guard<std::mutex> g(_link);
++		memset(_mem, 0xFF, sizeof(_mem));
++		_mb.wr(MB_CTRL, 0);
++		_mb.wr(MB_MAGIC, MAGIC_VALUE);
++		_state = FS_IDLE;
++		_frame = 0;
++		_reloaded = false;
++		Status();
++	}
++	_quit = false;
++	_running = true;
++	_emu->RegisterInputProvider(this);
++	_thread = std::thread([this]() { Run(); });
++	return true;
++}
++
++void MisterNetplay::Stop()
++{
++	if(!_running && !_thread.joinable()) return;
++	_quit = true;
++	if(_thread.joinable()) _thread.join();
++	_running = false;
++	_emu->UnregisterInputProvider(this);
++	RestoreSettings();
++}
++
++// --------------------------------------------------------------- the virtual core
++
++void MisterNetplay::Status()
++{
++	_mb.wr(MB_STATUS, (uint64_t)_frame << 32 | (uint64_t)_state << 24 | (uint64_t)_error << 16 | _stalls);
++}
++
++bool MisterNetplay::Fetch(uint32_t f, uint8_t* p1, uint8_t* p2)
++{
++	uint64_t w = _mb.rd(ring_off(MB_INPUT, f));
++	uint32_t hi = (uint32_t)(w >> 32), lo = (uint32_t)w;
++	uint32_t tag = (f & 0xFFFF) << 16 | (uint32_t)_sess << 8;
++	if((hi & 0xFFFFFF00) != tag || (lo & 0xFFFFFF00) != tag) return false;
++	*p1 = (uint8_t)lo;
++	*p2 = (uint8_t)hi;
++	return true;
++}
++
++void MisterNetplay::PostLocal(uint32_t f, uint8_t joy)
++{
++	uint32_t half = (f & 0xFFFF) << 16 | (uint32_t)_sess << 8 | joy;
++	_mb.wr(ring_off(MB_LOCAL, f), (uint64_t)half << 32 | half);
++}
++
++// The netplay thread's half of rtl/netplay.sv: CTRL and the start; the ticks
++// themselves happen on the emulation thread in SetInput.
++void MisterNetplay::LinkStep()
++{
++	std::lock_guard<std::mutex> g(_link);
++	uint64_t ctrl = _mb.rd(MB_CTRL);
++	bool ok = (uint32_t)(ctrl >> 32) == CTRL_MAGIC;
++	bool en = ok && (ctrl & 1), run = ok && (ctrl & 2);
++	switch(_state) {
++		case FS_IDLE:
++			if(en) {
++				_state = FS_ARMED; _sess = (uint8_t)(ctrl >> 8); _frame = 0; _error = 0; _stalls = 0;
++				_reloaded = false;
++				Status();
++			}
++			break;
++		case FS_ARMED:
++			if(!en) { _state = FS_IDLE; _reloaded = false; Status(); }
++			else if(run) { _state = FS_PRIME; Status(); }
++			break;
++		case FS_PRIME: {
++			if(!en) { _state = FS_IDLE; _reloaded = false; Status(); break; }
++			uint8_t a1, a2, b1, b2;
++			if(Fetch(0, &a1, &a2) && Fetch(1, &b1, &b2)) {
++				_state = FS_RUN;
++				_frame = 0;
++				_cur1 = a1; _cur2 = a2;
++				PostLocal(0, 0);
++				Status();
++			}
++			break;
++		}
++		case FS_RUN:
++			if(!en) { _state = FS_IDLE; _error |= FE_CTRL_DROP; _reloaded = false; Status(); }
++			break;
++		default:
++			if(!en) { _state = FS_IDLE; _reloaded = false; Status(); }
++			break;
++	}
++}
++
++// Mesen's controller bits (Up, Down, Left, Right, Start, Select, B, A) <->
++// the MiSTer's joy byte {Right, Left, Down, Up, Start, Select, B, A} (bit 7..0)
++static const uint8_t _misterBit[8] = { 4, 5, 6, 7, 3, 2, 1, 0 };
++
++uint8_t MisterNetplay::ReadPad(BaseControlDevice* device)
++{
++	if(_testPadSeed) {
++		// test: a different, reproducible pattern on each side, changing every few frames
++		uint32_t x = (_frame / 7 + 1) * 2654435761u ^ _testPadSeed * 40503u;
++		x ^= x >> 13; x *= 0x5bd1e995; x ^= x >> 15;
++		return (uint8_t)(x & ~0x0Cu);   // no Start/Select, so the test game keeps running
++	}
++	uint8_t j = 0;
++	for(int i = 0; i < 8; i++) {
++		if(device->IsPressed((uint8_t)i)) j |= (uint8_t)(1 << _misterBit[i]);
++	}
++	return j;
++}
++
++void MisterNetplay::WritePad(BaseControlDevice* device, uint8_t joy)
++{
++	device->ClearState();
++	for(int i = 0; i < 8; i++) {
++		device->SetBitValue((uint8_t)i, (joy >> _misterBit[i]) & 1);
++	}
++}
++
++bool MisterNetplay::SetInput(BaseControlDevice* device)
++{
++	if(!_running || device->GetControllerType() != ControllerType::NesController) return false;
++	uint8_t port = device->GetPort();
++	if(port > 1) return false;
++	if(port == 0) _polledConsole = _emu->GetConsole().get();
++
++	uint64_t tEnter = now_ms();
++	std::unique_lock<std::mutex> g(_link);
++	uint64_t tLocked = now_ms();
++	if(port == 1) {
++		// player 2's port: the value fetched at this tick for port 0
++		if(_state != FS_RUN) return false;
++		WritePad(device, _cur2);
++		return true;
++	}
++
++	// Port 0: this is the frame tick.
++	IConsole* console = _emu->GetConsole().get();
++	bool newConsole = _reloaded && console != _oldConsole;
++	if(_testLog && console != _lastConsole) { _lastConsole = console; fprintf(_testLog, "# first poll on console=%p state=%d new=%d\n", (void*)console, _state, (int)newConsole); fflush(_testLog); }
++	if(_state != FS_RUN && !newConsole) return false;   // no session (or before our power cycle): local play
++
++	// Hold here until the session runs and INPUT[frame+1] is there. The
++	// netplay thread ends a session by writing CTRL=0 (state IDLE).
++	bool counted = false;
++	uint64_t waitStart = now_ms();
++	for(;;) {
++		uint8_t p1, p2;
++		if(!_running || _quit) return false;
++		if(_state == FS_RUN && Fetch(_frame + 1, &p1, &p2)) {
++			uint8_t local = ReadPad(device);
++			_frame++;
++			_cur1 = p1; _cur2 = p2;
++			PostLocal(_frame, local);
++			_reloaded = false;
++			Status();
++			if(_testLog) {
++				ConsoleMemoryInfo ram = _emu->GetMemory(MemoryType::NesInternalRam);
++				uint32_t h = 2166136261u;
++				for(uint32_t i = 0; i < ram.Size; i++) h = (h ^ ((uint8_t*)ram.Memory)[i]) * 16777619u;
++				uint64_t t = now_ms();
++				fprintf(_testLog, "%u %02x %02x %08x %llu %llu %llu %llu\n", _frame, p1, p2, h, (unsigned long long)t, (unsigned long long)(t - waitStart), (unsigned long long)(tLocked - tEnter), (unsigned long long)(tEnter - _lastExit));
++			}
++			WritePad(device, p1);
++			_lastExit = now_ms();
++			return true;
++		}
++		if(_state == FS_IDLE || _state == FS_ERROR) { _reloaded = false; return false; }
++		if(!counted && _state == FS_RUN) { _stalls++; counted = true; Status(); }
++		g.unlock();
++		std::this_thread::sleep_for(std::chrono::milliseconds(1));
++		g.lock();
++	}
++}
++
++// --------------------------------------------------------------- power-on settings
++
++void MisterNetplay::ApplySettings(const netplay::Settings& s)
++{
++	EmuSettings* es = _emu->GetSettings();
++	NesConfig cfg = es->GetNesConfig();
++	EmulationConfig emu = es->GetEmulationConfig();
++	if(!_overridden) {
++		_savedNes = cfg;
++		_savedRunAhead = emu.RunAheadFrames;
++		_overridden = true;
++	}
++	cfg.RamPowerOnState = s.ram_clear == 2 ? RamState::AllOnes : RamState::AllZeros;
++	cfg.Region = s.sys_type == 2 ? ConsoleRegion::Pal : ConsoleRegion::Ntsc;
++	cfg.RandomizeMapperPowerOnState = false;
++	cfg.RandomizeCpuPpuAlignment = false;
++	cfg.PpuExtraScanlinesBeforeNmi = 0;
++	cfg.PpuExtraScanlinesAfterNmi = 0;
++	cfg.RemoveSpriteLimit = s.extra_spr != 0;
++	cfg.AdaptiveSpriteLimit = false;
++	cfg.EnableOamDecay = false;
++	cfg.InputScanline = 241;
++	es->SetNesConfig(cfg);
++	emu.RunAheadFrames = 0;
++	es->SetEmulationConfig(emu);
++}
++
++void MisterNetplay::RestoreSettings()
++{
++	if(!_overridden) return;
++	EmuSettings* es = _emu->GetSettings();
++	NesConfig cfg = _savedNes;
++	es->SetNesConfig(cfg);
++	EmulationConfig emu = es->GetEmulationConfig();
++	emu.RunAheadFrames = _savedRunAhead;
++	es->SetEmulationConfig(emu);
++	_overridden = false;
++}
++
++// --------------------------------------------------------------- the netplay thread
++
++static string RandomRoom()
++{
++	std::random_device rd;
++	char b[9];
++	snprintf(b, sizeof(b), "%08x", (unsigned)rd());
++	return b;
++}
++
++void MisterNetplay::Run()
++{
++	netplay::LocalInfo li;
++	string game;
++	LocalInfo(&li, &game);
++
++	Udp udp;
++	bool opened;
++	if(!_cfg.server.empty()) {
++		UdpConfig uc;
++		uc.server = _cfg.server; uc.key = _cfg.key; uc.name = _cfg.name; uc.direct = _cfg.direct; uc.port = _cfg.port;
++		ServerReg r;
++		r.host = _cfg.host;
++		r.room = _cfg.host ? RandomRoom() : (_cfg.room.empty() ? "*" : _cfg.room);
++		memcpy(r.md5, li.rom_md5, 16);
++		r.game = game;
++		opened = udp.OpenServer(uc, r);
++		if(!opened) Message("Netplay: cannot reach server (check the server address)");
++	} else {
++		opened = udp.OpenDirect(_cfg.port, _cfg.host ? "" : _cfg.peer);
++		if(!opened) Message(_cfg.host ? "Netplay: cannot open the port" : "Netplay: cannot reach the host (check the address)");
++	}
++	if(!opened) { _running = false; return; }
++
++	std::random_device rd;
++	uint8_t seed = (uint8_t)(rd() | 1);
++	Session s(_cfg.host ? M_HOST : M_JOIN, _cfg.delay, _mb, &udp, nullptr, seed);
++	s.set_adopt_peer(true);
++	s.set_local(li);
++
++	uint32_t seenMsg = 0;
++	bool left = false;
++	while(!_quit) {
++		uint64_t now = now_ms();
++		udp.Tick(now);
++		LinkStep();
++		s.step(now);
++		LinkStep();
++
++		if(s.reload_requested()) {
++			// Only once the emulation runs (it has polled this console's input):
++			// a power cycle while Mesen is still loading the game (an automatic
++			// start from the GameLoaded notification) leaves the emulation stopped.
++			while(!_quit && _polledConsole.load() != _emu->GetConsole().get()) {
++				std::this_thread::sleep_for(std::chrono::milliseconds(5));
++			}
++			if(_quit) break;
++			// the MiSTer reloads the ROM; here: the same power-on settings, then a power cycle
++			ApplySettings(s.local().settings);
++			{
++				std::lock_guard<std::mutex> g(_link);
++				_oldConsole = _emu->GetConsole().get();
++				_reloaded = true;
++			}
++			if(_testLog) { fprintf(_testLog, "# power cycle from console=%p\n", (void*)_oldConsole); fflush(_testLog); }
++			_emu->PowerCycle();
++			if(_testLog) { fprintf(_testLog, "# power cycle done, console=%p\n", (void*)_emu->GetConsole().get()); fflush(_testLog); }
++			s.reload_done(now_ms());
++		}
++
++		if(const char* n = udp.TakeNotice()) Message(n);
++		if(s.msg_seq() != seenMsg) {
++			seenMsg = s.msg_seq();
++			string m = s.message();
++			if(udp.ViaServer() && m.rfind("Netplay: playing", 0) == 0) {
++				char t[96];
++				snprintf(t, sizeof(t), "Netplay: playing with %s (delay %u, %s)", udp.PeerName(), s.delay(), udp.Direct() ? "direct" : "through the server");
++				m = t;
++			}
++			Message(m);
++		}
++		if(s.phase() == PH_DONE && !left) {
++			left = true;
++			udp.Leave();
++		}
++		std::this_thread::sleep_for(std::chrono::milliseconds(1));
++	}
++	if(s.phase() != PH_DONE) s.stop(now_ms(), "Netplay: stopped");
++	{
++		std::lock_guard<std::mutex> g(_link);
++		_mb.wr(MB_CTRL, 0);
++		_state = FS_IDLE;
++		_reloaded = false;
++	}
++	_running = false;
++}
+diff --git a/Core/Netplay/Mister/MisterNetplay.h b/Core/Netplay/Mister/MisterNetplay.h
+new file mode 100644
+index 00000000..0d9c07ef
+--- /dev/null
++++ b/Core/Netplay/Mister/MisterNetplay.h
+@@ -0,0 +1,101 @@
++// MisterNetplay.h — NES netplay compatible with the MiSTer NES netplay core.
++//
++// Mesen plays the part of the MiSTer's FPGA (rtl/netplay.sv) towards the same
++// session engine and UDP protocol the MiSTer uses (copied, unchanged in
++// behaviour, in MnpProto/MnpSession): at the start of every VBlank (scanline
++// 241, Mesen's input scanline) it posts the local controller as LOCAL[k] and
++// applies INPUT[k] = {player 1, player 2} to the two controller ports, waiting
++// when it has not arrived yet. A session starts with a power cycle with the
++// same power-on settings as the MiSTer peer (RAM $00/$FF, NTSC/PAL, no random
++// power-on state). Mesen sends no CRCs, so there is no per-frame checksum.
++#pragma once
++#include "pch.h"
++#include <atomic>
++#include <mutex>
++#include <thread>
++#include "Shared/Interfaces/IInputProvider.h"
++#include "Shared/Interfaces/INotificationListener.h"
++#include "Shared/SettingTypes.h"
++#include "Netplay/Mister/MnpSession.h"
++#include "Netplay/Mister/MnpUdp.h"
++
++class Emulator;
++class BaseControlDevice;
++class IConsole;
++
++struct MisterNetplayConfig
++{
++	bool host = true;
++	std::string peer;          // direct join: the host's address
++	uint16_t port = 7845;
++	std::string server;        // netplay-server host[:port]; empty = direct
++	std::string key;
++	std::string name;
++	bool direct = true;
++	std::string room;          // join through a server: room id, empty = same game
++	uint8_t delay = 4;
++};
++
++class MisterNetplay final : public IInputProvider, public INotificationListener, public std::enable_shared_from_this<MisterNetplay>
++{
++public:
++	static void Init(Emulator* emu);              // once, at startup (reads MESEN_NETPLAY for automatic start)
++	static shared_ptr<MisterNetplay> Get();
++	static void Shutdown();                       // before the emulator is released
++
++	bool Start(const MisterNetplayConfig& cfg);   // needs an NES game loaded
++	void Stop();
++	bool IsActive() { return _running; }
++	string GetStatus();
++
++	bool SetInput(BaseControlDevice* device) override;
++	void ProcessNotification(ConsoleNotificationType type, void* parameter) override;
++
++	explicit MisterNetplay(Emulator* emu);
++	~MisterNetplay();
++
++private:
++	void Run();
++	void LinkStep();
++	void Status();
++	bool Fetch(uint32_t f, uint8_t* p1, uint8_t* p2);
++	void PostLocal(uint32_t f, uint8_t joy);
++	void PowerCycle();
++	void ApplySettings(const netplay::Settings& s);
++	void RestoreSettings();
++	void Message(const string& text);
++	bool LocalInfo(netplay::LocalInfo* li, string* game);
++	uint8_t ReadPad(BaseControlDevice* device);
++	void WritePad(BaseControlDevice* device, uint8_t joy);
++
++	Emulator* _emu;
++	MisterNetplayConfig _cfg;
++	std::thread _thread;
++	std::atomic<bool> _running { false };
++	std::atomic<bool> _quit { false };
++
++	// the virtual core (rtl/netplay.sv at the mailbox level)
++	uint8_t _mem[netplay::MB_SIZE] = {};
++	netplay::Mailbox _mb { _mem };
++	std::mutex _link;
++	uint8_t _state = netplay::FS_IDLE, _sess = 0, _error = 0;
++	uint32_t _frame = 0;
++	uint16_t _stalls = 0;
++	uint8_t _cur1 = 0, _cur2 = 0;
++	IConsole* _oldConsole = nullptr;   // the console before our power cycle
++	bool _reloaded = false;            // our power cycle is done: hold the new console at its first tick until RUN
++	std::atomic<IConsole*> _polledConsole { nullptr };   // the console whose input the emulation thread last polled
++
++	bool _overridden = false;
++	NesConfig _savedNes {};
++	uint32_t _savedRunAhead = 0;
++
++	std::mutex _msgLock;
++	string _status;
++
++	// test hooks (MNP_TESTPAD, MNP_TESTLOG)
++	uint32_t _testPadSeed = 0;
++	FILE* _testLog = nullptr;
++	uint64_t _lastExit = 0;
++	IConsole* _lastConsole = nullptr;
++};
+diff --git a/Core/Netplay/Mister/MnpMd5.cpp b/Core/Netplay/Mister/MnpMd5.cpp
+new file mode 100644
+index 00000000..7bc3f45d
+--- /dev/null
++++ b/Core/Netplay/Mister/MnpMd5.cpp
+@@ -0,0 +1,102 @@
++#include "pch.h"
++#include "Netplay/Mister/MnpMd5.h"
++#include <stdio.h>
++#include <string.h>
++
++namespace netplay {
++
++static const uint32_t K[64] = {
++	0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
++	0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
++	0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
++	0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
++	0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
++	0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
++	0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
++	0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
++};
++static const uint8_t R[64] = {
++	7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
++	5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
++	4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
++	6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
++};
++
++Md5::Md5()
++{
++	_h[0] = 0x67452301; _h[1] = 0xefcdab89; _h[2] = 0x98badcfe; _h[3] = 0x10325476;
++}
++
++void Md5::Block(const uint8_t* p)
++{
++	uint32_t m[16];
++	for(int i = 0; i < 16; i++) {
++		m[i] = (uint32_t)p[i * 4] | (uint32_t)p[i * 4 + 1] << 8 | (uint32_t)p[i * 4 + 2] << 16 | (uint32_t)p[i * 4 + 3] << 24;
++	}
++	uint32_t a = _h[0], b = _h[1], c = _h[2], d = _h[3];
++	for(int i = 0; i < 64; i++) {
++		uint32_t f; int g;
++		if(i < 16) { f = (b & c) | (~b & d); g = i; }
++		else if(i < 32) { f = (d & b) | (~d & c); g = (5 * i + 1) & 15; }
++		else if(i < 48) { f = b ^ c ^ d; g = (3 * i + 5) & 15; }
++		else { f = c ^ (b | ~d); g = (7 * i) & 15; }
++		uint32_t t = d;
++		d = c;
++		c = b;
++		uint32_t x = a + f + K[i] + m[g];
++		b = b + (x << R[i] | x >> (32 - R[i]));
++		a = t;
++	}
++	_h[0] += a; _h[1] += b; _h[2] += c; _h[3] += d;
++}
++
++void Md5::Update(const uint8_t* data, size_t len)
++{
++	_len += len;
++	while(len > 0) {
++		size_t n = 64 - _used;
++		if(n > len) n = len;
++		memcpy(_buf + _used, data, n);
++		_used += n; data += n; len -= n;
++		if(_used == 64) { Block(_buf); _used = 0; }
++	}
++}
++
++void Md5::Final(uint8_t out[16])
++{
++	uint64_t bits = _len * 8;
++	uint8_t pad = 0x80;
++	Update(&pad, 1);
++	uint8_t zero = 0;
++	while(_used != 56) Update(&zero, 1);
++	uint8_t l[8];
++	for(int i = 0; i < 8; i++) l[i] = (uint8_t)(bits >> (8 * i));
++	Update(l, 8);
++	for(int i = 0; i < 4; i++) {
++		for(int j = 0; j < 4; j++) out[i * 4 + j] = (uint8_t)(_h[i] >> (8 * j));
++	}
++}
++
++bool Md5::OfFile(const std::string& path, uint8_t out[16])
++{
++	FILE* f = fopen(path.c_str(), "rb");
++	if(!f) return false;
++	Md5 m;
++	uint8_t buf[16384];
++	size_t n;
++	while((n = fread(buf, 1, sizeof(buf), f)) > 0) m.Update(buf, n);
++	bool ok = !ferror(f);
++	fclose(f);
++	m.Final(out);
++	return ok;
++}
++
++std::string Md5::Hex(const uint8_t d[16])
++{
++	static const char* x = "0123456789abcdef";
++	std::string s;
++	for(int i = 0; i < 16; i++) { s += x[d[i] >> 4]; s += x[d[i] & 15]; }
++	return s;
++}
++
++}
+diff --git a/Core/Netplay/Mister/MnpMd5.h b/Core/Netplay/Mister/MnpMd5.h
+new file mode 100644
+index 00000000..02fe0260
+--- /dev/null
++++ b/Core/Netplay/Mister/MnpMd5.h
+@@ -0,0 +1,28 @@
++// MnpMd5.h — MD5 (RFC 1321), used to identify ROM and save files the same way
++// the MiSTer does (md5 of the whole file).
++#pragma once
++#include <stdint.h>
++#include <stddef.h>
++#include <string>
++
++namespace netplay {
++
++class Md5
++{
++public:
++	Md5();
++	void Update(const uint8_t* data, size_t len);
++	void Final(uint8_t out[16]);
++
++	static bool OfFile(const std::string& path, uint8_t out[16]);
++	static std::string Hex(const uint8_t d[16]);
++
++private:
++	void Block(const uint8_t* p);
++	uint32_t _h[4];
++	uint64_t _len = 0;
++	uint8_t _buf[64];
++	size_t _used = 0;
++};
++
++}
+diff --git a/Core/Netplay/Mister/MnpProto.cpp b/Core/Netplay/Mister/MnpProto.cpp
+new file mode 100644
+index 00000000..d362a7b6
+--- /dev/null
++++ b/Core/Netplay/Mister/MnpProto.cpp
+@@ -0,0 +1,264 @@
++#include "pch.h"
++// netplay_proto.cpp — see netplay_proto.h
++
++#include <stdio.h>
++#include <string.h>
++#include <ctype.h>
++#include "MnpProto.h"
++
++namespace netplay {
++
++// ---------------------------------------------------------------------------
++// Mailbox
++
++bool decode_local(uint64_t w, uint32_t frame, uint8_t session, uint8_t *joy)
++{
++	uint32_t hi = (uint32_t)(w >> 32), lo = (uint32_t)w;
++	uint32_t tag = (frame & 0xFFFF) << 16 | (uint32_t)session << 8;
++	if ((hi & 0xFFFFFF00) != tag || (lo & 0xFFFFFF00) != tag) return false;
++	if ((hi & 0xFF) != (lo & 0xFF)) return false;
++	*joy = (uint8_t)lo;
++	return true;
++}
++
++bool decode_crc(uint64_t w, uint32_t frame, uint32_t *crc)
++{
++	uint32_t hi = (uint32_t)(w >> 32), lo = (uint32_t)w;
++	uint32_t tag = frame & 0xFFFF;
++	if ((hi >> 16) != tag || (lo >> 16) != tag) return false;
++	*crc = (hi & 0xFFFF) << 16 | (lo & 0xFFFF);
++	return true;
++}
++
++Status decode_status(uint64_t w)
++{
++	Status s;
++	s.frame  = (uint32_t)(w >> 32);
++	s.state  = (uint8_t)((w >> 24) & 0x07);
++	s.error  = (uint8_t)(w >> 16);
++	s.stalls = (uint16_t)w;
++	return s;
++}
++
++// ---------------------------------------------------------------------------
++// Settings
++
++uint32_t pack_settings(const Settings &s)
++{
++	return (uint32_t)(s.sys_type & 7)
++	     | (uint32_t)(s.ram_clear & 3) << 3
++	     | (uint32_t)(s.ppu_reset & 1) << 5
++	     | (uint32_t)(s.extra_spr & 1) << 6
++	     | (uint32_t)(s.mask_edges & 3) << 7
++	     | (uint32_t)(s.overscan & 3) << 9
++	     | (uint32_t)(s.debug_dots & 1) << 12;
++}
++
++Settings unpack_settings(uint32_t w)
++{
++	Settings s {};
++	s.sys_type   = (uint8_t)(w & 7);
++	s.ram_clear  = (uint8_t)(w >> 3 & 3);
++	s.ppu_reset  = (uint8_t)(w >> 5 & 1);
++	s.extra_spr  = (uint8_t)(w >> 6 & 1);
++	s.mask_edges = (uint8_t)(w >> 7 & 3);
++	s.overscan   = (uint8_t)(w >> 9 & 3);
++	s.debug_dots = (uint8_t)(w >> 12 & 1);
++	s.cheats_off = 1;
++	return s;
++}
++
++const char *reject_text(uint8_t r)
++{
++	switch (r)
++	{
++	case REJ_OK:        return "OK";
++	case REJ_PROTOCOL:  return "Different netplay version";
++	case REJ_CORE:      return "Different NES core build";
++	case REJ_ROM:       return "Different ROM file";
++	case REJ_SAV:       return "Different save (.sav) file";
++	case REJ_SETTINGS:  return "Different core settings";
++	case REJ_RAM_CLEAR: return "Set RAM Clear to $00 or $FF";
++	case REJ_CHEATS:    return "Turn cheats off";
++	case REJ_SYSTEM:    return "Only NTSC/PAL cartridges";
++	case REJ_DELAY:     return "Delay must be 2-15";
++	case REJ_BUSY:      return "Host is busy";
++	default:          return "Rejected";
++	}
++}
++
++uint8_t check_local(const Settings &s, uint8_t rom_region, uint8_t delay)
++{
++	if (delay < 2 || delay > 15) return REJ_DELAY;
++	if (s.ram_clear != 1 && s.ram_clear != 2) return REJ_RAM_CLEAR;
++	// System Type: 0 Auto, 1 NTSC, 2 PAL, 3 Dendy, 4 Vs.
++	if (s.sys_type == 3 || s.sys_type >= 4) return REJ_SYSTEM;
++	if (s.sys_type == 0 && rom_region >= 2) return REJ_SYSTEM;
++	return REJ_OK;
++}
++
++// case-insensitive file extension compare (no strcasecmp on Windows)
++static bool ext_is(const char *a, const char *b)
++{
++	for (; *a && *b; a++, b++)
++		if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) return false;
++	return !*a && !*b;
++}
++
++uint8_t rom_region_from_header(const uint8_t *hdr, size_t len, const char *ext)
++{
++	if (ext && (ext_is(ext, "fds") || ext_is(ext, "nsf"))) return 3;
++	if (len < 16 || memcmp(hdr, "NES\x1A", 4)) return 3;
++
++	bool nes2 = (hdr[7] & 0x0C) == 0x08;
++	uint8_t console = hdr[7] & 0x03;            // 1 = Vs. System, 2 = PlayChoice
++	if (console == 1) return 3;
++	if (!nes2) return 0;                        // iNES 1.0: core assumes NTSC
++	switch (hdr[12] & 0x03)
++	{
++	case 0:  return 0;                          // NTSC
++	case 1:  return 1;                          // PAL
++	case 2:  return 0;                          // multi-region: the core's Auto runs it as NTSC (NES.sv)
++	default: return 2;                          // Dendy
++	}
++}
++
++void recording_path(char *out, size_t cap, const char *file, const char *rom)
++{
++	if (file && *file) { snprintf(out, cap, "%s", file); return; }
++	const char *base = rom ? strrchr(rom, '/') : nullptr;
++	base = base ? base + 1 : (rom ? rom : "");
++	const char *dot = strrchr(base, '.');
++	int len = dot && dot != base ? (int)(dot - base) : (int)strlen(base);
++	if (!len) { snprintf(out, cap, "netplay/rec.npr"); return; }
++	snprintf(out, cap, "netplay/%.*s.npr", len, base);
++}
++
++// ---------------------------------------------------------------------------
++// Packets
++
++namespace {
++
++struct Writer
++{
++	uint8_t *p; size_t cap, n; bool ok;
++	void u8(uint8_t v)   { if (n + 1 > cap) { ok = false; return; } p[n++] = v; }
++	void u16(uint16_t v) { u8((uint8_t)v); u8((uint8_t)(v >> 8)); }
++	void u32(uint32_t v) { u16((uint16_t)v); u16((uint16_t)(v >> 16)); }
++	void raw(const uint8_t *s, size_t l) { for (size_t i = 0; i < l; i++) u8(s[i]); }
++};
++
++struct Reader
++{
++	const uint8_t *p; size_t len, n; bool ok;
++	uint8_t u8()   { if (n + 1 > len) { ok = false; return 0; } return p[n++]; }
++	uint16_t u16() { uint16_t a = u8(); return (uint16_t)(a | u8() << 8); }
++	uint32_t u32() { uint32_t a = u16(); return a | (uint32_t)u16() << 16; }
++	void raw(uint8_t *d, size_t l) { for (size_t i = 0; i < l; i++) d[i] = u8(); }
++};
++
++} // namespace
++
++size_t encode(const Packet &p, uint8_t *buf, size_t cap)
++{
++	Writer w{buf, cap, 0, true};
++	w.u32(PKT_MAGIC);
++	w.u8(p.type);
++	w.u8(p.session);
++
++	switch (p.type)
++	{
++	case P_HELLO:
++	case P_HELLO_ACK:
++		w.u8(p.hello.version);
++		w.raw(p.hello.core_build, 16);
++		w.raw(p.hello.rom_md5, 16);
++		w.raw(p.hello.sav_md5, 16);
++		w.u32(p.hello.settings);
++		w.u8(p.hello.delay);
++		if (p.type == P_HELLO_ACK)
++		{
++			w.u8(p.hello.accept);
++			w.u8(p.hello.reason);
++		}
++		break;
++
++	case P_START:
++		break;
++
++	case P_INPUT:
++		if (p.input.count == 0 || p.input.count > MAX_HISTORY) return 0;
++		w.u32(p.input.first_frame);
++		w.u8(p.input.count);
++		w.raw(p.input.joy, p.input.count);
++		break;
++
++	case P_CRC:
++		w.u32(p.crc.frame);
++		w.u32(p.crc.crc);
++		break;
++
++	case P_BYE:
++		w.u8(p.reason);
++		break;
++
++	default:
++		return 0;
++	}
++
++	return w.ok ? w.n : 0;
++}
++
++bool decode(const uint8_t *buf, size_t len, Packet *p)
++{
++	Reader r{buf, len, 0, true};
++	memset(p, 0, sizeof(*p));
++	if (r.u32() != PKT_MAGIC || !r.ok) return false;
++	p->type = r.u8();
++	p->session = r.u8();
++
++	switch (p->type)
++	{
++	case P_HELLO:
++	case P_HELLO_ACK:
++		p->hello.version = r.u8();
++		r.raw(p->hello.core_build, 16);
++		r.raw(p->hello.rom_md5, 16);
++		r.raw(p->hello.sav_md5, 16);
++		p->hello.settings = r.u32();
++		p->hello.delay = r.u8();
++		if (p->type == P_HELLO_ACK)
++		{
++			p->hello.accept = r.u8();
++			p->hello.reason = r.u8();
++		}
++		break;
++
++	case P_START:
++		break;
++
++	case P_INPUT:
++		p->input.first_frame = r.u32();
++		p->input.count = r.u8();
++		if (!r.ok || p->input.count == 0 || p->input.count > MAX_HISTORY) return false;
++		r.raw(p->input.joy, p->input.count);
++		break;
++
++	case P_CRC:
++		p->crc.frame = r.u32();
++		p->crc.crc = r.u32();
++		break;
++
++	case P_BYE:
++		p->reason = r.u8();
++		break;
++
++	default:
++		return false;
++	}
++
++	// trailing bytes mean a different layout: reject rather than guess
++	return r.ok && r.n == len;
++}
++
++} // namespace netplay
+diff --git a/Core/Netplay/Mister/MnpProto.h b/Core/Netplay/Mister/MnpProto.h
+new file mode 100644
+index 00000000..0b1186f6
+--- /dev/null
++++ b/Core/Netplay/Mister/MnpProto.h
+@@ -0,0 +1,170 @@
++// netplay_proto.h — NES netplay: wire format and mailbox layout (SPEC.md 4, 7)
++//
++// Pure data handling with no I/O, so it builds and is unit tested on x86.
++
++#ifndef NETPLAY_PROTO_H
++#define NETPLAY_PROTO_H
++
++#include <stdint.h>
++#include <stddef.h>
++
++namespace netplay {
++
++// ---------------------------------------------------------------------------
++// DDR3 mailbox, shared with rtl/netplay.sv
++
++constexpr uint32_t MB_PHYS       = 0x3C000000;
++constexpr uint32_t MB_SIZE       = 0x4000;
++
++constexpr uint32_t MB_MAGIC      = 0x0000;
++constexpr uint32_t MB_STATUS     = 0x0008;
++constexpr uint32_t MB_CTRL       = 0x0010;
++constexpr uint32_t MB_LOCAL      = 0x1000;
++constexpr uint32_t MB_CRC        = 0x1800;
++constexpr uint32_t MB_INPUT      = 0x2000;
++constexpr uint32_t MB_RING       = 256;
++
++constexpr uint64_t MAGIC_VALUE   = 0x313030504E53454EULL;   // "NESNP001"
++
++enum FpgaState : uint8_t { FS_IDLE = 0, FS_ARMED = 1, FS_PRIME = 2, FS_RUN = 3, FS_ERROR = 4 };
++enum FpgaError : uint8_t { FE_UNDERRUN = 1, FE_CTRL_DROP = 2, FE_RELOAD = 4 };
++
++struct Status
++{
++	uint32_t frame;
++	uint8_t  state;
++	uint8_t  error;
++	uint16_t stalls;
++};
++
++inline uint32_t ring_off(uint32_t base, uint32_t frame) { return base + (frame & (MB_RING - 1)) * 8; }
++
++// CTRL is only believed by the FPGA with CTRL_MAGIC in its upper half: DDR3
++// is not cleared between cores, and a stray word must never arm netplay.
++constexpr uint32_t CTRL_MAGIC    = 0x4C525443;   // "CTRL"
++
++inline uint64_t ctrl_word(bool enable, bool run, uint8_t session)
++{
++	if (!enable) return 0;
++	return (uint64_t)CTRL_MAGIC << 32 | (uint64_t)session << 8 | (run ? 2u : 0u) | 1u;
++}
++
++// INPUT[f]: both 32-bit halves carry the frame tag and session, so a torn
++// 64-bit store is never mistaken for a valid entry.
++inline uint64_t input_word(uint32_t frame, uint8_t session, uint8_t p1, uint8_t p2)
++{
++	uint32_t tag = (uint32_t)(frame & 0xFFFF) << 16 | (uint32_t)session << 8;
++	return (uint64_t)(tag | p2) << 32 | (tag | p1);
++}
++
++// Words that can never decode as valid: tags in the two halves differ.
++constexpr uint64_t INVALID_WORD  = 0xFFFF000000000000ULL;
++
++bool decode_local(uint64_t w, uint32_t frame, uint8_t session, uint8_t *joy);
++bool decode_crc(uint64_t w, uint32_t frame, uint32_t *crc);
++Status decode_status(uint64_t w);
++
++// ---------------------------------------------------------------------------
++// OSD settings that change emulation, packed for the handshake (SPEC.md 8)
++
++struct Settings
++{
++	uint8_t sys_type;      // status [72:70]
++	uint8_t ram_clear;     // status [66:65]
++	uint8_t ppu_reset;     // status [64]
++	uint8_t extra_spr;     // status [25]
++	uint8_t mask_edges;    // status [28:27]
++	uint8_t overscan;      // status [68:67]
++	uint8_t cheats_off;    // status [20], 1 = off. Not checked: the core forces cheats off while netplay is active,
++	                       // and the option is hidden (left at On) when the game has no cheat file
++	uint8_t debug_dots;    // status [69], changes the picture
++};
++
++uint32_t pack_settings(const Settings &s);
++Settings unpack_settings(uint32_t w);   // Mesen: the peer's settings word
++
++// Why a session cannot start, or 0 if it can. Same codes go into HELLO_ACK.
++enum Reject : uint8_t
++{
++	REJ_OK = 0,
++	REJ_PROTOCOL,      // different protocol version
++	REJ_CORE,          // different core build
++	REJ_ROM,           // different ROM
++	REJ_SAV,           // different battery save
++	REJ_SETTINGS,      // different OSD settings
++	REJ_RAM_CLEAR,     // RAM Clear must be $00 or $FF
++	REJ_CHEATS,        // no longer sent (kept so the values stay the same)
++	REJ_SYSTEM,        // Dendy, Vs. System, FDS and NSF are not supported in v1
++	REJ_DELAY,         // delay outside 2..15
++	REJ_BUSY,          // host already has a peer
++};
++
++const char *reject_text(uint8_t r);
++
++// Checks one side can take part at all (independent of the peer).
++uint8_t check_local(const Settings &s, uint8_t rom_region, uint8_t delay);
++
++// rom_region from the iNES header: 0 NTSC, 1 PAL, 2 Dendy/multi, 3 Vs. or not iNES.
++uint8_t rom_region_from_header(const uint8_t *hdr, size_t len, const char *ext);
++
++// Recording file for record/replay: the ini's file= if set, otherwise one file
++// per game, "netplay/<ROM file name>.npr" (relative to /media/fat).
++void recording_path(char *out, size_t cap, const char *file, const char *rom);
++
++// ---------------------------------------------------------------------------
++// UDP packets (all little endian)
++
++constexpr uint32_t PKT_MAGIC     = 0x31504E4E;   // "NNP1"
++constexpr uint8_t  PROTO_VERSION = 1;
++constexpr int      MAX_HISTORY   = 16;            // inputs per INPUT packet
++constexpr int      MAX_PACKET    = 128;
++
++enum PacketType : uint8_t { P_HELLO = 1, P_HELLO_ACK = 2, P_START = 3, P_INPUT = 4, P_CRC = 5, P_BYE = 6 };
++
++struct Hello
++{
++	uint8_t  version;
++	uint8_t  core_build[16];
++	uint8_t  rom_md5[16];
++	uint8_t  sav_md5[16];
++	uint32_t settings;
++	uint8_t  delay;
++	uint8_t  accept;       // ACK only
++	uint8_t  reason;       // ACK only
++};
++
++struct InputRun
++{
++	uint32_t first_frame;
++	uint8_t  count;
++	uint8_t  joy[MAX_HISTORY];
++};
++
++struct CrcReport
++{
++	uint32_t frame;
++	uint32_t crc;
++};
++
++struct Packet
++{
++	uint8_t type;
++	uint8_t session;
++	union
++	{
++		Hello     hello;      // HELLO, HELLO_ACK
++		InputRun  input;      // INPUT
++		CrcReport crc;        // CRC
++		uint8_t   reason;     // BYE
++	};
++};
++
++// Returns the encoded length, or 0 if the packet does not fit.
++size_t encode(const Packet &p, uint8_t *buf, size_t cap);
++
++// Returns false for anything malformed; never reads past len.
++bool decode(const uint8_t *buf, size_t len, Packet *p);
++
++} // namespace netplay
++
++#endif
+diff --git a/Core/Netplay/Mister/MnpSession.cpp b/Core/Netplay/Mister/MnpSession.cpp
+new file mode 100644
+index 00000000..54a5a71c
+--- /dev/null
++++ b/Core/Netplay/Mister/MnpSession.cpp
+@@ -0,0 +1,486 @@
++#include "pch.h"
++// netplay_session.cpp — see netplay_session.h and SPEC.md
++
++#include <stdarg.h>
++#include <stdio.h>
++#include <string.h>
++#include "MnpSession.h"
++
++namespace netplay {
++
++Session::Session(Mode mode, uint8_t delay, Mailbox mb, Transport *net, Recording *rec,
++                 uint8_t session_seed, Timing t)
++	: mode_(mode), delay_(delay), mb_(mb), net_(net), rec_(rec), t_(t), seed_(session_seed)
++{
++	// A replay must use the delay it was recorded with, or every input shifts.
++	if (mode_ == M_REPLAY && rec_ && rec_->delay) delay_ = rec_->delay;
++	if (mode_ == M_RECORD && rec_) rec_->delay = delay_;
++	local_.assign(WIN, Slot8{0, 0, false});
++	remote_.assign(WIN, Slot8{0, 0, false});
++	my_crc_.assign(WIN, Slot32{0, 0, false});
++	peer_crc_.assign(WIN, Slot32{0, 0, false});
++}
++
++void Session::set_local(const LocalInfo &info)
++{
++	info_ = info;
++	have_info_ = true;
++}
++
++// ---------------------------------------------------------------------------
++// Messages and endings
++
++void Session::say(const char *fmt, ...)
++{
++	va_list ap;
++	va_start(ap, fmt);
++	vsnprintf(msg_, sizeof(msg_), fmt, ap);
++	va_end(ap);
++	msg_seq_++;
++}
++
++void Session::fail(uint64_t now, uint8_t bye_reason, const char *fmt, ...)
++{
++	(void)now;
++	va_list ap;
++	va_start(ap, fmt);
++	vsnprintf(msg_, sizeof(msg_), fmt, ap);
++	va_end(ap);
++	msg_seq_++;
++
++	if (phase_ >= PH_ARM) mb_.wr(MB_CTRL, ctrl_word(false, false, sess_));
++	if (net_ && phase_ >= PH_HANDSHAKE)
++	{
++		Packet p {};
++		p.type = P_BYE;
++		p.session = sess_;
++		p.reason = bye_reason;
++		send(p);
++	}
++	failed_ = true;
++	reload_req_ = false;
++	phase_ = PH_DONE;
++}
++
++void Session::finish_ok(uint64_t now, const char *text)
++{
++	(void)now;
++	mb_.wr(MB_CTRL, ctrl_word(false, false, sess_));
++	say("%s", text);
++	phase_ = PH_DONE;
++}
++
++void Session::stop(uint64_t now, const char *why)
++{
++	if (phase_ == PH_DONE) return;
++	fail(now, 0, "%s", why);
++	failed_ = false;   // a requested stop is not an error
++}
++
++// ---------------------------------------------------------------------------
++// Network helpers
++
++void Session::send(const Packet &p)
++{
++	uint8_t buf[MAX_PACKET];
++	size_t n = encode(p, buf, sizeof(buf));
++	if (n && net_) net_->send(buf, n);
++}
++
++void Session::send_hello(uint8_t type, uint8_t accept, uint8_t reason)
++{
++	Packet p {};
++	p.type = type;
++	p.session = sess_;
++	p.hello.version = PROTO_VERSION;
++	memcpy(p.hello.core_build, info_.core_build, 16);
++	memcpy(p.hello.rom_md5, info_.rom_md5, 16);
++	memcpy(p.hello.sav_md5, info_.sav_md5, 16);
++	p.hello.settings = pack_settings(info_.settings);
++	p.hello.delay = delay_;
++	p.hello.accept = accept;
++	p.hello.reason = reason;
++	send(p);
++}
++
++void Session::adopt(const Hello &h)
++{
++	if (!adopt_peer_) return;
++	memcpy(info_.core_build, h.core_build, 16);
++	info_.settings = unpack_settings(h.settings);
++}
++
++uint8_t Session::compare_peer(const Hello &h) const
++{
++	if (h.version != PROTO_VERSION) return REJ_PROTOCOL;
++	if (memcmp(h.core_build, info_.core_build, 16)) return REJ_CORE;
++	if (memcmp(h.rom_md5, info_.rom_md5, 16)) return REJ_ROM;
++	if (memcmp(h.sav_md5, info_.sav_md5, 16)) return REJ_SAV;
++	if (h.settings != pack_settings(info_.settings)) return REJ_SETTINGS;
++	return REJ_OK;
++}
++
++// ---------------------------------------------------------------------------
++
++void Session::step(uint64_t now)
++{
++	// Drain the socket first: handshake and run both depend on it.
++	if (net_ && phase_ != PH_DONE && phase_ != PH_WAIT_CORE)
++	{
++		uint8_t buf[MAX_PACKET];
++		Packet p;
++		int n;
++		while (phase_ != PH_DONE && (n = net_->recv(buf, sizeof(buf))) >= 0)
++			if (decode(buf, (size_t)n, &p)) handle_packet(now, p);
++	}
++
++	switch (phase_)
++	{
++	case PH_WAIT_CORE:
++		if (!have_info_ || mb_.rd(MB_MAGIC) != MAGIC_VALUE) break;
++		// A previous session may have just written CTRL=0: wait until the core
++		// has seen it, or a fast re-arm would land before it ever went IDLE.
++		if (decode_status(mb_.rd(MB_STATUS)).state != FS_IDLE)
++		{
++			mb_.wr(MB_CTRL, ctrl_word(false, false, 0));
++			break;
++		}
++		{
++			uint8_t r = check_local(info_.settings, info_.rom_region, delay_);
++			if (r != REJ_OK)
++			{
++				// nothing armed yet: no BYE, no CTRL write
++				say("Netplay: %s", reject_text(r));
++				failed_ = true;
++				phase_ = PH_DONE;
++				break;
++			}
++		}
++		t_phase_ = now;
++		if (mode_ == M_HOST || mode_ == M_JOIN)
++		{
++			phase_ = PH_HANDSHAKE;
++			sess_ = 0;
++			say(mode_ == M_HOST ? "Netplay: waiting for player 2" : "Netplay: connecting to host");
++		}
++		else
++		{
++			sess_ = seed_ ? seed_ : 1;
++			arm(now);
++		}
++		break;
++
++	case PH_HANDSHAKE:
++		if (mode_ == M_JOIN && now - t_hello_ >= t_.hello_ms)
++		{
++			t_hello_ = now;
++			send_hello(P_HELLO, 0, 0);
++		}
++		break;
++
++	case PH_ARM:
++		if (decode_status(mb_.rd(MB_STATUS)).state == FS_ARMED)
++		{
++			reload_req_ = true;
++			phase_ = PH_RELOAD;
++			t_phase_ = now;
++			say("Netplay: loading ROM");
++		}
++		else if (now - t_phase_ > t_.arm_ms)
++		{
++			fail(now, 0, "Netplay: core did not respond");
++		}
++		break;
++
++	case PH_RELOAD:
++		break;   // reload_done() moves on
++
++	case PH_SETTLE:
++		if (now - t_phase_ < t_.settle_ms) break;
++		for (uint32_t f = 0; f < delay_; f++)
++			mb_.wr(ring_off(MB_INPUT, f), input_word(f, sess_, 0, 0));
++		input_next_ = delay_;
++		if (mode_ == M_HOST || mode_ == M_JOIN)
++		{
++			phase_ = PH_READY;
++			t_start_ = 0;
++			t_rx_ = now;
++			say("Netplay: waiting for other player");
++		}
++		else start_run(now);
++		break;
++
++	case PH_READY:
++		if (now - t_start_ >= t_.start_ms)
++		{
++			t_start_ = now;
++			Packet p {};
++			p.type = P_START;
++			p.session = sess_;
++			send(p);
++		}
++		if (peer_started_) start_run(now);
++		else if (now - t_rx_ > 30000) fail(now, 0, "Netplay: other player did not start");
++		break;
++
++	case PH_RUN:
++		run(now);
++		break;
++
++	case PH_DONE:
++		break;
++	}
++}
++
++void Session::handle_packet(uint64_t now, const Packet &p)
++{
++	// Before a session id is agreed only HELLO/HELLO_ACK make sense.
++	if (phase_ == PH_HANDSHAKE)
++	{
++		if (mode_ == M_HOST && p.type == P_HELLO)
++		{
++			adopt(p.hello);
++			uint8_t r = compare_peer(p.hello);
++			if (r == REJ_OK && (p.hello.delay < 2 || p.hello.delay > 15)) r = REJ_DELAY;
++			if (r != REJ_OK)
++			{
++				send_hello(P_HELLO_ACK, 0, r);
++				say("Netplay: player 2 rejected: %s", reject_text(r));
++				return;
++			}
++			net_->lock_peer();
++			sess_ = (uint8_t)(seed_ ? seed_ : 1);
++			send_hello(P_HELLO_ACK, 1, REJ_OK);
++			t_rx_ = now;
++			arm(now);
++		}
++		else if (mode_ == M_JOIN && p.type == P_HELLO_ACK)
++		{
++			if (!p.hello.accept)
++			{
++				// Mesen: a MiSTer host refuses our core build or settings; take
++				// its values and keep saying HELLO, the next one is accepted.
++				if (adopt_peer_ && (p.hello.reason == REJ_CORE || p.hello.reason == REJ_SETTINGS))
++				{
++					adopt(p.hello);
++					say("Netplay: using the host's core settings");
++					return;
++				}
++				fail(now, 0, "Netplay: host refused: %s", reject_text(p.hello.reason));
++				return;
++			}
++			adopt(p.hello);
++			uint8_t r = compare_peer(p.hello);
++			if (r != REJ_OK) { fail(now, 0, "Netplay: %s", reject_text(r)); return; }
++			if (p.hello.delay < 2 || p.hello.delay > 15 || p.session == 0) { fail(now, 0, "Netplay: bad reply from host"); return; }
++			net_->lock_peer();
++			sess_ = p.session;
++			delay_ = p.hello.delay;          // the host's delay wins
++			t_rx_ = now;
++			arm(now);
++		}
++		return;
++	}
++
++	// Join missed our ACK and is still saying HELLO (with session 0): repeat
++	// it. The transport is locked to that peer by now.
++	if (p.type == P_HELLO)
++	{
++		if (mode_ == M_HOST && phase_ != PH_DONE) send_hello(P_HELLO_ACK, 1, REJ_OK);
++		return;
++	}
++
++	if (p.session != sess_) return;
++	t_rx_ = now;
++
++	switch (p.type)
++	{
++	case P_START:
++		peer_started_ = true;
++		break;
++
++	case P_INPUT:
++		peer_started_ = true;             // it only sends INPUT once running
++		for (uint32_t i = 0; i < p.input.count; i++)
++		{
++			uint32_t f = p.input.first_frame + i;
++			if (f < p.input.first_frame) break;       // wrapped: malformed
++			if (f < remote_next_ || f >= remote_next_ + WIN) continue;
++			Slot8 &s = remote_[f % WIN];
++			s.f = f; s.v = p.input.joy[i]; s.ok = true;
++		}
++		while (remote_[remote_next_ % WIN].ok && remote_[remote_next_ % WIN].f == remote_next_)
++			remote_next_++;
++		break;
++
++	case P_CRC:
++		// the peer may start a little earlier: keep its CRCs while we wait
++		if (phase_ == PH_RUN || phase_ == PH_READY) put_crc(peer_crc_.data(), p.crc.frame, p.crc.crc, now);
++		break;
++
++	case P_BYE:
++		if (phase_ != PH_DONE) fail(now, 0, "Netplay: other player left");
++		break;
++
++	default:
++		break;
++	}
++}
++
++void Session::arm(uint64_t now)
++{
++	for (uint32_t i = 0; i < MB_RING; i++)
++	{
++		// INVALID_WORD, not 0: a zero CRC word decodes as a valid CRC[0] = 0.
++		mb_.wr(MB_LOCAL + i * 8, INVALID_WORD);
++		mb_.wr(MB_CRC + i * 8, INVALID_WORD);
++		mb_.wr(MB_INPUT + i * 8, INVALID_WORD);
++	}
++	mb_.wr(MB_CTRL, ctrl_word(true, false, sess_));
++	phase_ = PH_ARM;
++	t_phase_ = now;
++	say("Netplay: arming core");
++}
++
++void Session::reload_done(uint64_t now)
++{
++	if (phase_ != PH_RELOAD) return;
++	reload_req_ = false;
++	phase_ = PH_SETTLE;
++	t_phase_ = now;
++}
++
++void Session::start_run(uint64_t now)
++{
++	mb_.wr(MB_CTRL, ctrl_word(true, true, sess_));
++	phase_ = PH_RUN;
++	t_rx_ = now;
++	t_input_ = 0;
++	if (mode_ == M_HOST || mode_ == M_JOIN) say("Netplay: playing (delay %u)", delay_);
++	else say(mode_ == M_RECORD ? "Netplay: recording" : "Netplay: replaying");
++}
++
++void Session::put_crc(Slot32 *ring, uint32_t f, uint32_t v, uint64_t now)
++{
++	Slot32 &s = ring[f % WIN];
++	s.f = f; s.v = v; s.ok = true;
++
++	Slot32 *other = (ring == my_crc_.data()) ? peer_crc_.data() : my_crc_.data();
++	Slot32 &o = other[f % WIN];
++	if (o.ok && o.f == f)
++	{
++		if (o.v != v) { fail(now, 1, "Netplay: DESYNC at frame %u", f); return; }
++		crc_checked_++;
++	}
++}
++
++void Session::run(uint64_t now)
++{
++	Status st = decode_status(mb_.rd(MB_STATUS));
++	stalls_ = st.stalls;
++	if (st.state == FS_ERROR)
++	{
++		if (st.error & FE_RELOAD) fail(now, 0, "Netplay: ROM reloaded, session ended");
++		else fail(now, 0, "Netplay: core ran out of input (error %u)", st.error);
++		return;
++	}
++
++	// LOCAL[] from the FPGA
++	bool fresh = false;
++	uint8_t joy;
++	while (decode_local(mb_.rd(ring_off(MB_LOCAL, local_next_)), local_next_, sess_, &joy))
++	{
++		Slot8 &s = local_[local_next_ % WIN];
++		s.f = local_next_; s.v = joy; s.ok = true;
++		if (mode_ == M_RECORD && rec_) rec_->joy.push_back(joy);
++		local_next_++;
++		fresh = true;
++	}
++
++	if (mode_ == M_HOST || mode_ == M_JOIN)
++	{
++		// Every INPUT packet repeats the last few frames, so a lost packet is
++		// covered by the next one. Resend even with nothing new: the peer may
++		// be stalled waiting on exactly the packet that was lost.
++		if (local_next_ && (fresh || now - t_input_ >= t_.resend_ms))
++		{
++			t_input_ = now;
++			Packet p {};
++			p.type = P_INPUT;
++			p.session = sess_;
++			uint32_t n = local_next_ < (uint32_t)MAX_HISTORY ? local_next_ : (uint32_t)MAX_HISTORY;
++			p.input.first_frame = local_next_ - n;
++			p.input.count = (uint8_t)n;
++			for (uint32_t i = 0; i < n; i++) p.input.joy[i] = local_[(p.input.first_frame + i) % WIN].v;
++			send(p);
++		}
++		if (now - t_rx_ > t_.timeout_ms)
++		{
++			fail(now, 2, "Netplay: connection lost");
++			return;
++		}
++	}
++
++	// INPUT[k] = combine(LOCAL[k-D] here, LOCAL[k-D] there)
++	for (;;)
++	{
++		// Paced by the core in every mode: INPUT[k] is written only after the
++		// core has posted LOCAL[k-D], so the 256-entry ring can never overrun.
++		uint32_t src = input_next_ - delay_;
++		if (src >= local_next_) break;
++		uint8_t me, other = 0;
++
++		if (mode_ == M_REPLAY)
++		{
++			if (!rec_ || src >= rec_->joy.size()) break;
++			me = rec_->joy[src];                     // the recording replaces the pad
++		}
++		else me = local_[src % WIN].v;
++
++		if (mode_ == M_HOST || mode_ == M_JOIN)
++		{
++			if (src >= remote_next_) break;
++			other = remote_[src % WIN].v;
++		}
++
++		uint8_t p1 = (mode_ == M_JOIN) ? other : me;
++		uint8_t p2 = (mode_ == M_JOIN) ? me : other;
++		mb_.wr(ring_off(MB_INPUT, input_next_), input_word(input_next_, sess_, p1, p2));
++		input_next_++;
++	}
++
++	// CRC[] from the FPGA
++	uint32_t c;
++	while (phase_ == PH_RUN && decode_crc(mb_.rd(ring_off(MB_CRC, crc_next_)), crc_next_, &c))
++	{
++		uint32_t f = crc_next_++;
++		if (mode_ == M_RECORD && rec_) rec_->crc.push_back(c);
++		else if (mode_ == M_REPLAY && rec_)
++		{
++			if (f < rec_->crc.size())
++			{
++				if (rec_->crc[f] != c) { fail(now, 0, "Netplay: replay DESYNC at frame %u", f); return; }
++				crc_checked_++;
++			}
++		}
++		else
++		{
++			Packet p {};
++			p.type = P_CRC;
++			p.session = sess_;
++			p.crc.frame = f;
++			p.crc.crc = c;
++			send(p);
++			put_crc(my_crc_.data(), f, c, now);
++		}
++	}
++
++	if (mode_ == M_REPLAY && rec_ && phase_ == PH_RUN && crc_next_ >= rec_->crc.size() && crc_next_ > 0)
++	{
++		char text[96];
++		snprintf(text, sizeof(text), "Netplay: replay OK, %u frames match", crc_checked_);
++		finish_ok(now, text);
++	}
++}
++
++} // namespace netplay
+diff --git a/Core/Netplay/Mister/MnpSession.h b/Core/Netplay/Mister/MnpSession.h
+new file mode 100644
+index 00000000..a7ee6ab7
+--- /dev/null
++++ b/Core/Netplay/Mister/MnpSession.h
+@@ -0,0 +1,158 @@
++// netplay_session.h — NES netplay session engine (SPEC.md 3, 4, 7)
++//
++// Single-threaded and free of OS calls: the mailbox is a plain pointer and
++// the network sits behind Transport, so the whole engine runs in the x86
++// unit tests against a model of the FPGA side.
++
++#ifndef NETPLAY_SESSION_H
++#define NETPLAY_SESSION_H
++
++#include <stdint.h>
++#include <stddef.h>
++#include <vector>
++#include "MnpProto.h"
++
++namespace netplay {
++
++struct Mailbox
++{
++	volatile uint8_t *base;
++	uint64_t rd(uint32_t off) const { return *(volatile uint64_t *)(base + off); }
++	void wr(uint32_t off, uint64_t v) const { *(volatile uint64_t *)(base + off) = v; }
++};
++
++class Transport
++{
++public:
++	virtual ~Transport() {}
++	virtual void send(const uint8_t *buf, size_t len) = 0;
++	virtual int  recv(uint8_t *buf, size_t cap) = 0;   // length, or -1 if nothing waiting
++	virtual void lock_peer() = 0;                        // host: talk only to the last sender from now on
++};
++
++enum Mode : uint8_t { M_OFF, M_HOST, M_JOIN, M_RECORD, M_REPLAY };
++
++enum Phase : uint8_t
++{
++	PH_WAIT_CORE,   // waiting for the core's MAGIC and a loaded ROM
++	PH_HANDSHAKE,   // HELLO / HELLO_ACK
++	PH_ARM,         // CTRL.enable written, waiting for the core to hold reset
++	PH_RELOAD,      // main thread is reloading the ROM
++	PH_SETTLE,      // give the .sav time to load
++	PH_READY,       // START exchange
++	PH_RUN,
++	PH_DONE,
++};
++
++struct LocalInfo
++{
++	uint8_t  core_build[16];
++	uint8_t  rom_md5[16];
++	uint8_t  sav_md5[16];
++	Settings settings;
++	uint8_t  rom_region;
++};
++
++// Record/replay data: one controller byte and one CRC per frame.
++struct Recording
++{
++	uint8_t               delay = 0;   // input delay the recording was made with
++	std::vector<uint8_t>  joy;
++	std::vector<uint32_t> crc;
++};
++
++struct Timing
++{
++	uint32_t hello_ms   = 250;    // join: HELLO resend
++	uint32_t start_ms   = 100;    // START resend
++	uint32_t resend_ms  = 15;     // INPUT resend while nothing new
++	uint32_t timeout_ms = 5000;   // peer silent this long: connection lost
++	uint32_t arm_ms     = 2000;   // core must reach ARMED within this
++	uint32_t settle_ms  = 1000;   // after reload, before START
++};
++
++class Session
++{
++public:
++	Session(Mode mode, uint8_t delay, Mailbox mb, Transport *net, Recording *rec,
++	        uint8_t session_seed, Timing t = Timing());
++
++	// Call once before the first step(); a new ROM load means a new Session.
++	void set_local(const LocalInfo &info);
++	// Mesen: take the peer's core build and settings words instead of refusing
++	// a different one (a MiSTer and Mesen never have the same core build).
++	void set_adopt_peer(bool on) { adopt_peer_ = on; }
++	const LocalInfo &local() const { return info_; }
++
++	void step(uint64_t now_ms);
++	void stop(uint64_t now_ms, const char *why);   // user or core change
++
++	// Main-thread handshake for the ROM reload (SPEC.md "Sessionsstart" 3-4).
++	bool reload_requested() const { return reload_req_; }
++	void reload_done(uint64_t now_ms);
++
++	Phase       phase()   const { return phase_; }
++	bool        failed()  const { return failed_; }
++	const char *message() const { return msg_; }
++	uint32_t    msg_seq() const { return msg_seq_; }
++
++	uint32_t frames()      const { return local_next_; }
++	uint32_t crc_checked() const { return crc_checked_; }
++	uint16_t stalls()      const { return stalls_; }
++	uint8_t  session_id()  const { return sess_; }
++	uint8_t  delay()       const { return delay_; }
++
++private:
++	static constexpr uint32_t WIN = 1024;   // frames of history kept per stream
++
++	struct Slot8  { uint32_t f; uint8_t  v; bool ok; };
++	struct Slot32 { uint32_t f; uint32_t v; bool ok; };
++
++	void say(const char *fmt, ...);
++	void fail(uint64_t now, uint8_t bye_reason, const char *fmt, ...);
++	void finish_ok(uint64_t now, const char *text);
++	void send(const Packet &p);
++	void send_hello(uint8_t type, uint8_t accept, uint8_t reason);
++	uint8_t compare_peer(const Hello &h) const;
++	void handle_packet(uint64_t now, const Packet &p);
++	void arm(uint64_t now);
++	void start_run(uint64_t now);
++	void run(uint64_t now);
++	void put_crc(Slot32 *ring, uint32_t f, uint32_t v, uint64_t now);
++
++	Mode       mode_;
++	uint8_t    delay_;
++	Mailbox    mb_;
++	Transport *net_;
++	Recording *rec_;
++	Timing     t_;
++
++	Phase      phase_ = PH_WAIT_CORE;
++	bool       have_info_ = false;
++	LocalInfo  info_ {};
++	uint8_t    sess_ = 0;
++	uint8_t    seed_;
++	bool       failed_ = false;
++	bool       reload_req_ = false;
++	bool       peer_started_ = false;
++	bool       adopt_peer_ = false;
++	void       adopt(const Hello &h);
++	char       msg_[96] = "Netplay: waiting for core";
++	uint32_t   msg_seq_ = 1;
++
++	uint64_t   t_phase_ = 0, t_hello_ = 0, t_start_ = 0, t_input_ = 0, t_rx_ = 0;
++
++	uint32_t   local_next_ = 0;     // next LOCAL[] frame expected from the FPGA
++	uint32_t   remote_next_ = 0;    // first remote frame not yet received
++	uint32_t   input_next_ = 0;     // next INPUT[] frame to write
++	uint32_t   crc_next_ = 0;       // next CRC[] frame expected from the FPGA
++	uint32_t   crc_checked_ = 0;
++	uint16_t   stalls_ = 0;
++
++	std::vector<Slot8>  local_, remote_;
++	std::vector<Slot32> my_crc_, peer_crc_;
++};
++
++} // namespace netplay
++
++#endif
+diff --git a/Core/Netplay/Mister/MnpUdp.cpp b/Core/Netplay/Mister/MnpUdp.cpp
+new file mode 100644
+index 00000000..feae1a05
+--- /dev/null
++++ b/Core/Netplay/Mister/MnpUdp.cpp
+@@ -0,0 +1,403 @@
++#include "pch.h"
++#include "Netplay/Mister/MnpUdp.h"
++#include <stdio.h>
++#include <string.h>
++#include <ctype.h>
++#include <chrono>
++
++#ifdef _WIN32
++#pragma comment(lib, "ws2_32.lib")
++#define MNP_CLOSE closesocket
++#define MNP_BAD INVALID_SOCKET
++typedef int socklen_t;
++#else
++#include <sys/socket.h>
++#include <arpa/inet.h>
++#include <netdb.h>
++#include <unistd.h>
++#include <fcntl.h>
++#define MNP_CLOSE ::close
++#define MNP_BAD (-1)
++#endif
++
++namespace netplay {
++
++uint64_t now_ms()
++{
++	using namespace std::chrono;
++	return (uint64_t)duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
++}
++
++bool net_init()
++{
++#ifdef _WIN32
++	static bool done = false;
++	if(!done) {
++		WSADATA w;
++		if(WSAStartup(MAKEWORD(2, 2), &w) != 0) return false;
++		done = true;
++	}
++#endif
++	return true;
++}
++
++static bool set_nonblock(mnp_socket_t fd)
++{
++#ifdef _WIN32
++	u_long one = 1;
++	return ioctlsocket(fd, FIONBIO, &one) == 0;
++#else
++	int fl = fcntl(fd, F_GETFL, 0);
++	return fl >= 0 && fcntl(fd, F_SETFL, fl | O_NONBLOCK) == 0;
++#endif
++}
++
++// Player names: letters, digits, space and -_. , at most 16; common accented
++// Latin letters lose their accent; anything else is dropped (as the MiSTer).
++void clean_name(const char* in, char* out, size_t cap)
++{
++	size_t n = 0;
++	for(const unsigned char* p = (const unsigned char*)in; *p && n + 1 < cap && n < 16; p++) {
++		char c = 0;
++		if(*p == 0xC3 && p[1]) {
++			p++;
++			switch(*p) {
++				case 0xA5: case 0xA4: case 0xA0: case 0xA1: case 0xA2: c = 'a'; break;
++				case 0x85: case 0x84: case 0x80: case 0x81: case 0x82: c = 'A'; break;
++				case 0xB6: case 0xB8: case 0xB3: c = 'o'; break;
++				case 0x96: case 0x98: case 0x93: c = 'O'; break;
++				case 0xA9: case 0xA8: c = 'e'; break;
++				case 0x89: case 0x88: c = 'E'; break;
++				case 0xBC: c = 'u'; break;
++				case 0x9C: c = 'U'; break;
++			}
++		} else if(*p < 0x80 && isalnum(*p)) {
++			c = (char)*p;
++		} else if(*p == ' ' || *p == '-' || *p == '_' || *p == '.') {
++			c = (char)*p;
++		}
++		if(c) out[n++] = c;
++	}
++	out[n] = 0;
++	while(n && out[n - 1] == ' ') out[--n] = 0;
++	size_t lead = strspn(out, " ");
++	if(lead) memmove(out, out + lead, n - lead + 1);
++}
++
++static void split_hostport(const std::string& in, uint16_t def, std::string& host, uint16_t& port)
++{
++	host = in;
++	port = def;
++	size_t c = in.rfind(':');
++	if(c != std::string::npos) {
++		host = in.substr(0, c);
++		unsigned long p = strtoul(in.c_str() + c + 1, nullptr, 10);
++		if(p > 0 && p < 65536) port = (uint16_t)p;
++	}
++}
++
++static bool resolve(const std::string& host, uint16_t port, sockaddr_in* out)
++{
++	addrinfo hints {}, *res = nullptr;
++	hints.ai_family = AF_INET;
++	hints.ai_socktype = SOCK_DGRAM;
++	char ps[8];
++	snprintf(ps, sizeof(ps), "%u", port);
++	if(getaddrinfo(host.c_str(), ps, &hints, &res) || !res) return false;
++	memcpy(out, res->ai_addr, sizeof(*out));
++	freeaddrinfo(res);
++	return true;
++}
++
++static bool parse_addr(const std::string& s, sockaddr_in* out)
++{
++	size_t c = s.rfind(':');
++	if(c == std::string::npos || c > 15) return false;
++	std::string ip = s.substr(0, c);
++	char* end = nullptr;
++	unsigned long port = strtoul(s.c_str() + c + 1, &end, 10);
++	if(!end || *end || !port || port > 65535) return false;
++	sockaddr_in a {};
++	a.sin_family = AF_INET;
++	if(inet_pton(AF_INET, ip.c_str(), &a.sin_addr) != 1 || !a.sin_addr.s_addr) return false;
++	a.sin_port = htons((uint16_t)port);
++	*out = a;
++	return true;
++}
++
++static bool unicast(const sockaddr_in& a)
++{
++	uint32_t ip = ntohl(a.sin_addr.s_addr);
++	return ip && (ip >> 28) != 0xE && (ip >> 28) != 0xF;
++}
++
++static bool is_private(const sockaddr_in& a)
++{
++	uint32_t ip = ntohl(a.sin_addr.s_addr);
++	return (ip >> 24) == 10 || (ip >> 20) == 0xAC1 || (ip >> 16) == 0xC0A8 || (ip >> 24) == 127 || (ip >> 16) == 0xA9FE;
++}
++
++static bool same_addr(const sockaddr_in& a, const sockaddr_in& b)
++{
++	return a.sin_addr.s_addr == b.sin_addr.s_addr && a.sin_port == b.sin_port;
++}
++
++// Tab-separated fields of a control packet after "NPS1 "
++static int split_fields(const char* b, size_t n, std::string* f, int max)
++{
++	int k = 0;
++	f[0].clear();
++	for(size_t i = 5; i < n; i++) {
++		unsigned char c = (unsigned char)b[i];
++		if(c == '\t') {
++			if(++k >= max) return 0;
++			f[k].clear();
++		} else if(c == '\r' || c == '\n') {
++			break;
++		} else if(c >= 0x20 && c < 0x7F && f[k].size() < 80) {
++			f[k] += (char)c;
++		}
++	}
++	return k + 1;
++}
++
++Udp::~Udp()
++{
++	Leave();
++	if(_open) MNP_CLOSE(_fd);
++}
++
++bool Udp::OpenDirect(uint16_t port, const std::string& peer)
++{
++	if(!net_init()) return false;
++	_fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
++	if(_fd == MNP_BAD) return false;
++	_open = true;
++	int one = 1;
++	setsockopt(_fd, SOL_SOCKET, SO_REUSEADDR, (const char*)&one, sizeof(one));
++	set_nonblock(_fd);
++	sockaddr_in a {};
++	a.sin_family = AF_INET;
++	a.sin_addr.s_addr = htonl(INADDR_ANY);
++	a.sin_port = htons(peer.empty() ? port : 0);
++	if(bind(_fd, (sockaddr*)&a, sizeof(a)) < 0) return false;
++	if(!peer.empty()) {
++		std::string h;
++		uint16_t p;
++		split_hostport(peer, port, h, p);
++		if(!resolve(h, p, &_peer)) return false;
++		_havePeer = _locked = true;
++	}
++	return true;
++}
++
++bool Udp::OpenServer(const UdpConfig& c, const ServerReg& r)
++{
++	if(!net_init()) return false;
++	_fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
++	if(_fd == MNP_BAD) return false;
++	_open = true;
++	set_nonblock(_fd);
++	sockaddr_in a {};
++	a.sin_family = AF_INET;
++	a.sin_addr.s_addr = htonl(INADDR_ANY);
++	if(bind(_fd, (sockaddr*)&a, sizeof(a)) < 0) return false;
++
++	std::string h;
++	uint16_t port;
++	split_hostport(c.server, c.port, h, port);
++	if(!resolve(h, port, &_srv)) return false;
++	_server = true;
++	_directWanted = c.direct;
++	_host = r.host;
++	_key = c.key.empty() ? "-" : c.key;
++	for(char& ch : _key) if(ch == ' ' || ch == '\t') ch = '_';
++	_room = r.room;
++
++	// The local address another player on the same LAN can use
++	_local = "0.0.0.0:0";
++	mnp_socket_t t = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
++	if(t != MNP_BAD) {
++		sockaddr_in la {}, me {};
++		socklen_t ll = sizeof(la), ml = sizeof(me);
++		if(!connect(t, (sockaddr*)&_srv, sizeof(_srv)) && !getsockname(t, (sockaddr*)&la, &ll) && !getsockname(_fd, (sockaddr*)&me, &ml)) {
++			char ip[INET_ADDRSTRLEN];
++			inet_ntop(AF_INET, &la.sin_addr, ip, sizeof(ip));
++			_local = std::string(ip) + ":" + std::to_string(ntohs(me.sin_port));
++		}
++		MNP_CLOSE(t);
++	}
++
++	char nm[17];
++	clean_name(c.name.c_str(), nm, sizeof(nm));
++	_name = *nm ? nm : "Mesen";
++	_core = r.core;
++	for(char ch : r.game) if((unsigned char)ch >= 0x20 && (unsigned char)ch < 0x7F && _game.size() < 80) _game += ch;
++	static const char* x = "0123456789abcdef";
++	for(int i = 0; i < 16; i++) { _md5 += x[r.md5[i] >> 4]; _md5 += x[r.md5[i] & 15]; }
++	BuildReg();
++	RegisterNow(0);
++	return true;
++}
++
++void Udp::BuildReg()
++{
++	_reg = "NPS1 REG\t" + _key + "\t" + _room + "\t" + (_host ? "host" : "join") + "\t" + _name + "\t" + _local + "\t" + _core + "\t" + _md5 + "\t" + _game;
++}
++
++void Udp::SendTo(const void* buf, size_t len, const sockaddr_in& to)
++{
++	sendto(_fd, (const char*)buf, (int)len, 0, (const sockaddr*)&to, sizeof(to));
++}
++
++void Udp::RegisterNow(uint64_t now)
++{
++	_tReg = now ? now : now_ms();
++	SendTo(_reg.data(), _reg.size(), _srv);
++}
++
++void Udp::Notice(const char* text)
++{
++	if(!strcmp(text, _notice)) return;
++	snprintf(_notice, sizeof(_notice), "%s", text);
++	_noticeSeq++;
++}
++
++const char* Udp::TakeNotice()
++{
++	if(_noticeSeq == _noticeShown) return nullptr;
++	_noticeShown = _noticeSeq;
++	return _notice;
++}
++
++void Udp::Tick(uint64_t now)
++{
++	if(!_server || _left) return;
++	if(now - _tReg >= (_registered ? 3000u : 1000u)) RegisterNow(now);
++	if(!_haveCand || !_directWanted) return;
++	if(_directOk && now - _tDirectRx > 2000) {
++		_directOk = false;
++		_tPunchStart = now;
++		Notice("Netplay: direct connection lost, through the server");
++	}
++	uint64_t every = _directOk ? 500 : now - _tPunchStart < 5000 ? 100 : 1000;
++	if(now - _tPunch >= every) {
++		_tPunch = now;
++		std::string m = std::string("NPS1 PUNCH\t") + _token;
++		if(_directOk) {
++			SendTo(m.data(), m.size(), _direct);
++		} else {
++			for(int i = 0; i < _ncand; i++) SendTo(m.data(), m.size(), _cand[i]);
++		}
++	}
++}
++
++void Udp::Leave()
++{
++	if(!_server || _left || !_open) return;
++	_left = true;
++	std::string m = "NPS1 BYE\t" + _key + "\t" + _room + "\t" + (_host ? "host" : "join");
++	SendTo(m.data(), m.size(), _srv);
++}
++
++void Udp::send(const uint8_t* buf, size_t len)
++{
++	if(!_open) return;
++	if(_server) {
++		SendTo(buf, len, _directOk ? _direct : _srv);
++		return;
++	}
++	if(_havePeer) SendTo(buf, len, _peer);
++}
++
++int Udp::recv(uint8_t* buf, size_t cap)
++{
++	if(!_open) return -1;
++	for(;;) {
++		sockaddr_in from {};
++		socklen_t fl = sizeof(from);
++		int n = (int)recvfrom(_fd, (char*)buf, (int)cap, 0, (sockaddr*)&from, &fl);
++		if(n < 0) return -1;
++		if(_server) {
++			bool fromSrv = same_addr(from, _srv);
++			if(n >= 5 && !memcmp(buf, "NPS1 ", 5)) {
++				if(fromSrv) ServerReply((const char*)buf, (size_t)n);
++				else PunchPacket((const char*)buf, (size_t)n, from);
++				continue;
++			}
++			if(fromSrv) { _sessionRx = true; return n; }
++			if(_directOk && same_addr(from, _direct)) { _tDirectRx = now_ms(); _sessionRx = true; return n; }
++			if(_directWanted) {
++				for(int i = 0; i < _ncand; i++) if(same_addr(from, _cand[i])) { _sessionRx = true; return n; }
++				if(_haveCand && _direct.sin_port && same_addr(from, _direct)) { _sessionRx = true; return n; }
++			}
++			continue;
++		}
++		if(_locked) {
++			if(!same_addr(from, _peer)) continue;
++		} else {
++			_peer = from;
++			_havePeer = true;
++		}
++		return n;
++	}
++}
++
++void Udp::ServerReply(const char* b, size_t n)
++{
++	std::string f[8];
++	int k = split_fields(b, n, f, 8);
++	char text[96];
++	if(k >= 4 && f[0] == "OK") {
++		if(!_host && f[3].size() == 8 && f[3].find_first_not_of("0123456789abcdef") == std::string::npos && _room != f[3]) {
++			_room = f[3];
++			BuildReg();
++		}
++		if(_registered) return;
++		_registered = true;
++		if(_host) Notice("Netplay: room open on the server");
++	} else if(k >= 2 && f[0] == "ERR") {
++		_registered = false;
++		snprintf(text, sizeof(text), "Netplay: server: %.70s", f[1].c_str());
++		Notice(text);
++	} else if(k >= 5 && f[0] == "PEER" && f[4].size() == 16) {
++		bool fresh = strcmp(_token, f[4].c_str()) != 0;
++		char nm[17];
++		clean_name(f[1].c_str(), nm, sizeof(nm));
++		if(!fresh || (_token[0] && _sessionRx)) return;
++		snprintf(_token, sizeof(_token), "%s", f[4].c_str());
++		snprintf(_peerName, sizeof(_peerName), "%s", *nm ? nm : "player");
++		_ncand = 0;
++		if(parse_addr(f[2], &_cand[_ncand]) && unicast(_cand[_ncand])) _ncand++;
++		if(parse_addr(f[3], &_cand[_ncand]) && unicast(_cand[_ncand]) && is_private(_cand[_ncand]) && !(_ncand && same_addr(_cand[0], _cand[_ncand]))) _ncand++;
++		_haveCand = _ncand > 0;
++		_directOk = false;
++		_tPunchStart = now_ms();
++		_tPunch = 0;
++		snprintf(text, sizeof(text), _host ? "Netplay: %s joined" : "Netplay: joining %s", _peerName);
++		Notice(text);
++	}
++}
++
++void Udp::PunchPacket(const char* b, size_t n, const sockaddr_in& from)
++{
++	if(!_directWanted || !_haveCand) return;
++	std::string f[3];
++	int k = split_fields(b, n, f, 3);
++	if(k != 2 || (f[0] != "PUNCH" && f[0] != "PUNCHACK") || f[1] != _token) return;
++	if(f[0] == "PUNCH") {
++		std::string m = std::string("NPS1 PUNCHACK\t") + _token;
++		SendTo(m.data(), m.size(), from);
++		if(_directOk && same_addr(from, _direct)) _tDirectRx = now_ms();
++		return;
++	}
++	_tDirectRx = now_ms();
++	if(_directOk && same_addr(from, _direct)) return;
++	_direct = from;
++	_directOk = true;
++	char text[96];
++	snprintf(text, sizeof(text), "Netplay: direct connection to %s", _peerName);
++	Notice(text);
++}
++
++}
+diff --git a/Core/Netplay/Mister/MnpUdp.h b/Core/Netplay/Mister/MnpUdp.h
+new file mode 100644
+index 00000000..f8b447dd
+--- /dev/null
++++ b/Core/Netplay/Mister/MnpUdp.h
+@@ -0,0 +1,92 @@
++// MnpUdp.h — UDP transport for MiSTer NES netplay: direct IP, or through a
++// netplay-server (room registration, hole punching, relay fallback). The same
++// wire behaviour as Main_MiSTer support/netplay/netplay.cpp (class Udp).
++#pragma once
++#include <stdint.h>
++#include <stddef.h>
++#include <string>
++#include "Netplay/Mister/MnpSession.h"
++
++#ifdef _WIN32
++#include <winsock2.h>
++#include <ws2tcpip.h>
++typedef SOCKET mnp_socket_t;
++#else
++#include <netinet/in.h>
++typedef int mnp_socket_t;
++#endif
++
++namespace netplay {
++
++struct ServerReg
++{
++	bool host = false;
++	std::string room;     // host: its random id; join: the room's id or "*"
++	std::string core = "NES";
++	uint8_t md5[16] = {};
++	std::string game;
++};
++
++struct UdpConfig
++{
++	std::string peer;     // direct join: the host's address
++	uint16_t port = 7845;
++	std::string server;   // "host[:port]": use a netplay-server
++	std::string key;
++	std::string name;
++	bool direct = true;   // server mode: try hole punching
++};
++
++bool net_init();          // WSAStartup on Windows; no-op elsewhere
++
++class Udp : public Transport
++{
++public:
++	~Udp() override;
++	bool OpenDirect(uint16_t port, const std::string& peer);   // peer empty: host, listen on port
++	bool OpenServer(const UdpConfig& c, const ServerReg& r);
++
++	void Tick(uint64_t now);    // registration and hole punching (server mode)
++	void Leave();               // BYE to the server
++	const char* TakeNotice();   // an OSD message, once per change
++	const char* PeerName() const { return _peerName; }
++	bool Direct() const { return _directOk; }
++	bool ViaServer() const { return _server; }
++
++	void send(const uint8_t* buf, size_t len) override;
++	int recv(uint8_t* buf, size_t cap) override;
++	void lock_peer() override { if(_havePeer) _locked = true; }
++
++private:
++	void Notice(const char* text);
++	void BuildReg();
++	void RegisterNow(uint64_t now);
++	void ServerReply(const char* b, size_t n);
++	void PunchPacket(const char* b, size_t n, const sockaddr_in& from);
++	void SendTo(const void* buf, size_t len, const sockaddr_in& to);
++
++	mnp_socket_t _fd = (mnp_socket_t)-1;
++	bool _open = false;
++	sockaddr_in _peer {};
++	bool _havePeer = false, _locked = false;
++
++	bool _server = false, _host = false, _registered = false, _left = false;
++	sockaddr_in _srv {};
++	uint64_t _tReg = 0;
++	std::string _reg, _key, _room, _name, _local, _core, _game, _md5;
++	bool _sessionRx = false;
++
++	bool _directWanted = true, _haveCand = false, _directOk = false;
++	sockaddr_in _cand[2] {}, _direct {};
++	int _ncand = 0;
++	char _token[17] = {}, _peerName[17] = {};
++	uint64_t _tPunch = 0, _tPunchStart = 0, _tDirectRx = 0;
++
++	char _notice[96] = {};
++	uint32_t _noticeSeq = 0, _noticeShown = 0;
++};
++
++void clean_name(const char* in, char* out, size_t cap);
++uint64_t now_ms();
++
++}
+diff --git a/InteropDLL/EmuApiWrapper.cpp b/InteropDLL/EmuApiWrapper.cpp
+index 1417fc6a..ad9c91f5 100644
+--- a/InteropDLL/EmuApiWrapper.cpp
++++ b/InteropDLL/EmuApiWrapper.cpp
+@@ -1,4 +1,5 @@
+ #include "Common.h"
++#include "Core/Netplay/Mister/MisterNetplay.h"
+ #include "Core/Shared/Emulator.h"
+ #include "Core/Shared/EmuSettings.h"
+ #include "Core/Shared/Video/VideoDecoder.h"
+@@ -131,6 +132,8 @@ extern "C"
+ 				KeyManager::RegisterKeyManager(_keyManager.get());
+ 			}
+ 		}
++
++		MisterNetplay::Init(_emu.get());
+ 	}
+ 
+ 	DllExport void __stdcall SetExclusiveFullscreenMode(bool fullscreen, void* windowHandle)
+@@ -239,6 +242,7 @@ extern "C"
+ 
+ 	DllExport void __stdcall Release()
+ 	{
++		MisterNetplay::Shutdown();
+ 		if(_emu) {
+ 			_emu->Stop(true);
+ 			_emu->Release();
+diff --git a/InteropDLL/MisterNetplayApiWrapper.cpp b/InteropDLL/MisterNetplayApiWrapper.cpp
+new file mode 100644
+index 00000000..0d8f3672
+--- /dev/null
++++ b/InteropDLL/MisterNetplayApiWrapper.cpp
+@@ -0,0 +1,42 @@
++#include "Common.h"
++#include "Core/Netplay/Mister/MisterNetplay.h"
++
++// NES netplay compatible with MiSTer (see Core/Netplay/Mister/MisterNetplay.h)
++extern "C"
++{
++	DllExport bool __stdcall MisterNetplayStart(bool host, char* peer, uint16_t port, char* server, char* key, char* name, bool direct, char* room, uint8_t delay)
++	{
++		shared_ptr<MisterNetplay> np = MisterNetplay::Get();
++		if(!np) return false;
++		MisterNetplayConfig c;
++		c.host = host;
++		c.peer = peer ? peer : "";
++		c.port = port;
++		c.server = server ? server : "";
++		c.key = key ? key : "";
++		c.name = name ? name : "";
++		c.direct = direct;
++		c.room = room ? room : "";
++		c.delay = delay;
++		return np->Start(c);
++	}
++
++	DllExport void __stdcall MisterNetplayStop()
++	{
++		if(shared_ptr<MisterNetplay> np = MisterNetplay::Get()) np->Stop();
++	}
++
++	DllExport bool __stdcall MisterNetplayIsActive()
++	{
++		shared_ptr<MisterNetplay> np = MisterNetplay::Get();
++		return np && np->IsActive();
++	}
++
++	DllExport void __stdcall MisterNetplayGetStatus(char* out, uint32_t size)
++	{
++		if(!out || !size) return;
++		string s;
++		if(shared_ptr<MisterNetplay> np = MisterNetplay::Get()) s = np->GetStatus();
++		snprintf(out, size, "%s", s.c_str());
++	}
++}
+-- 
+2.43.0
+

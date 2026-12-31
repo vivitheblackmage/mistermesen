@@ -1,0 +1,145 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Sun, 06 Dec 2026 22:09:59 +0000
+Subject: [PATCH 37/40] MiSTer netplay: SNES timing frames count toward a
+ desync only when they differ in a new way
+
+A detail of the picture drawn otherwise than the core's gave the same few
+CRC differences for as long as it showed, and a suspect recording in a
+session that had not parted.
+---
+ Core/Netplay/Mister/MisterNetplay.cpp |  6 ++---
+ Core/Netplay/Mister/MnpSession.cpp    | 21 +++++++++++------
+ Core/Netplay/Mister/MnpSession.h      | 33 +++++++++++++++++----------
+ 3 files changed, 37 insertions(+), 23 deletions(-)
+
+diff --git a/Core/Netplay/Mister/MisterNetplay.cpp b/Core/Netplay/Mister/MisterNetplay.cpp
+index 44cf4d3d..ebd264c9 100644
+--- a/Core/Netplay/Mister/MisterNetplay.cpp
++++ b/Core/Netplay/Mister/MisterNetplay.cpp
+@@ -967,11 +967,9 @@ void MisterNetplay::Run()
+ 			std::lock_guard<std::mutex> r(_recLock);
+ 			_recPeer.emplace_back(f, c);
+ 		});
+-		// CPU-timing frames that keep differing (SPEC 6, Frame CRC): in sync
+-		// the longest run seen is 894 frames and the most in a window of 3600
+-		// is 1038; after a desync all of them differ
++		// CPU-timing frames that keep differing in new ways (SPEC 6, Frame CRC)
+ 		netplay::Session::RiskyLimits lim;
+-		lim.suspect = 600; lim.stop = 1800; lim.window = 3600; lim.share_pct = 90; lim.suspect_share_pct = 60;
++		lim.suspect = 600; lim.stop = 1800; lim.window = 3600; lim.share_pct = 75; lim.suspect_share_pct = 50;
+ 		string rl = GetEnv("MNP_RISKY");   // tests: suspect,stop,window,share,suspectshare
+ 		if(!rl.empty()) {
+ 			uint32_t* v[5] = { &lim.suspect, &lim.stop, &lim.window, &lim.share_pct, &lim.suspect_share_pct };
+diff --git a/Core/Netplay/Mister/MnpSession.cpp b/Core/Netplay/Mister/MnpSession.cpp
+index e846dae6..27e9c867 100644
+--- a/Core/Netplay/Mister/MnpSession.cpp
++++ b/Core/Netplay/Mister/MnpSession.cpp
+@@ -451,8 +451,8 @@ void Session::start_run(uint64_t now)
+ void Session::resolve_match(uint32_t f, uint32_t mine, uint32_t peer, bool risky, uint64_t now)
+ {
+ 	bool ok = crc_match_ && crc_match_(f, peer);
+-	if (!ok && risky) { crc_risky_differed_++; note_compared(f, true, now); return; }
+-	if (ok && note_compared(f, false, now)) return;
++	if (!ok && risky) { crc_risky_differed_++; note_compared(f, mine ^ peer, now); return; }
++	if (ok && note_compared(f, 0, now)) return;
+ 	if (crc_send_)
+ 	{
+ 		Packet p {};
+@@ -483,15 +483,22 @@ void Session::put_crc(Slot32 *ring, uint32_t f, uint32_t v, uint64_t now)
+ 	{
+ 		if (o.v != v) { desync_frame_ = f; fail(now, 1, "Netplay: DESYNC at frame %u", f); return; }
+ 		crc_checked_++;
+-		note_compared(f, false, now);
++		note_compared(f, 0, now);
+ 	}
+ }
+ 
+-// Mesen: every compared frame in turn (RiskyLimits); true when it ended the session
+-bool Session::note_compared(uint32_t f, bool differs, uint64_t now)
++// Mesen: every compared frame in turn (RiskyLimits), diff = mine ^ peer, or 0
++// when they agree; true when it ended the session
++bool Session::note_compared(uint32_t f, uint32_t diff, uint64_t now)
+ {
+-	if (differs) { if (!risky_run_++) risky_run_first_ = f; }
+-	else risky_run_ = 0;
++	bool differs = diff && diffs_seen_.insert(diff).second;   // in a new way
++	if (differs)
++	{
++		diffs_order_.push_back(diff);
++		if (diffs_order_.size() > DIFFS_KEPT) { diffs_seen_.erase(diffs_order_.front()); diffs_order_.pop_front(); }
++		if (!risky_run_++) risky_run_first_ = f;
++	}
++	else if (!diff) risky_run_ = 0;
+ 	if (risky_run_ > risky_run_max_) risky_run_max_ = risky_run_;
+ 
+ 	uint32_t first = risky_run_first_;
+diff --git a/Core/Netplay/Mister/MnpSession.h b/Core/Netplay/Mister/MnpSession.h
+index 7f98f54a..d92190fc 100644
+--- a/Core/Netplay/Mister/MnpSession.h
++++ b/Core/Netplay/Mister/MnpSession.h
+@@ -11,6 +11,8 @@
+ #include <stddef.h>
+ #include <functional>
+ #include <vector>
++#include <deque>
++#include <unordered_set>
+ #include "MnpProto.h"
+ 
+ namespace netplay {
+@@ -147,14 +149,18 @@ public:
+ 	}
+ 	uint32_t crc_risky_differed() const { return crc_risky_differed_; }   // CRC_RISKY frames that differed
+ 	// Mesen: one CRC_RISKY frame that differs ends nothing, but after a real
+-	// desync every frame differs. stop: that many compared frames in a row
+-	// differ (CRC_RISKY ones: any frame that agrees ends the run), or
+-	// share_pct percent of the last `window` compared frames differ: the
+-	// session ends with "DESYNC at frame N", N the first differing frame of
+-	// that run or window. suspect: at a run that long, or at
+-	// suspect_share_pct percent of a full window, the hook gets that first
+-	// frame, once per session (Mesen writes a recording and plays on).
+-	// 0 turns a limit off.
++	// desync every frame differs, and each in its own way. A detail of the
++	// picture drawn otherwise than the core does also differs for as long as
++	// it shows, but the same few ways again and again (the CRC is linear: the
++	// same pixels changed the same way give the same CRC difference). So only
++	// new differences count: mine ^ peer not among the session's last
++	// DIFFS_KEPT. stop: that many of them with no agreeing frame in between
++	// (a known difference neither counts nor ends the run), or share_pct
++	// percent of the last `window` compared frames: the session ends with
++	// "DESYNC at frame N", N the first differing frame of that run or window.
++	// suspect: at a run that long, or at suspect_share_pct percent of a full
++	// window, the hook gets that first frame, once per session (Mesen writes
++	// a recording and plays on). 0 turns a limit off.
+ 	struct RiskyLimits { uint32_t suspect = 0, stop = 0, window = 0, share_pct = 0, suspect_share_pct = 0; };
+ 	void set_risky_limits(const RiskyLimits &l, std::function<void(uint32_t)> suspect_hook)
+ 	{
+@@ -163,8 +169,8 @@ public:
+ 	}
+ 	// Mesen: the first frame of the peer's input not here yet (pacing)
+ 	uint32_t remote_next() const { return remote_next_; }
+-	uint32_t risky_run_max() const { return risky_run_max_; }        // the longest run of differing frames
+-	uint32_t risky_share_max() const { return risky_share_max_; }    // the most differing frames in a full window
++	uint32_t risky_run_max() const { return risky_run_max_; }        // the most new differences in a run
++	uint32_t risky_share_max() const { return risky_share_max_; }    // the most new differences in a full window
+ 	// Mesen: every CRC the peer sends (its frame and value), for a recording
+ 	void set_peer_crc_hook(std::function<void(uint32_t, uint32_t)> hook) { peer_crc_hook_ = std::move(hook); }
+ 	// Mesen: the frame of the CRC difference that ended the session (UINT32_MAX:
+@@ -229,9 +235,12 @@ private:
+ 	std::function<void(uint32_t)> suspect_hook_;
+ 	bool       suspect_done_ = false;
+ 	uint32_t   risky_run_ = 0, risky_run_first_ = 0, risky_run_max_ = 0;
+-	std::vector<Slot32> risky_ring_;   // the last `window` compared frames: f, v = 1 if it differed
++	std::vector<Slot32> risky_ring_;   // the last `window` compared frames: f, v = 1 if it differed in a new way
++	static const size_t DIFFS_KEPT = 4096;
++	std::unordered_set<uint32_t> diffs_seen_;   // the ways (mine ^ peer) frames differed, the newest DIFFS_KEPT
++	std::deque<uint32_t> diffs_order_;
+ 	uint32_t   risky_ring_pos_ = 0, risky_ring_n_ = 0, risky_ring_bad_ = 0, risky_share_max_ = 0;
+-	bool       note_compared(uint32_t f, bool differs, uint64_t now);
++	bool       note_compared(uint32_t f, uint32_t diff, uint64_t now);
+ 	std::function<void(uint32_t, uint32_t)> peer_crc_hook_;
+ 	uint32_t   desync_frame_ = UINT32_MAX;
+ 	bool       peer_desync_ = false;
+-- 
+2.43.0
+

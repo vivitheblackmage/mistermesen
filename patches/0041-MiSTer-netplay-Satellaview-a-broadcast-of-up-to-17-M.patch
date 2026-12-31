@@ -1,0 +1,83 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Tue, 29 Dec 2026 19:43:56 +0000
+Subject: [PATCH 41/42] MiSTer netplay: Satellaview, a broadcast of up to 17
+ MiB taken, and said to the server (max=), as the MiSTer's Main
+
+A week of broadcasts with its 1 MB programs is about 7 MB. Mesen took 4 MiB
+and said nothing, so a server left the largest channels out. The whole of it
+may take a minute (15 s before, enough for 4 MiB on a slow line only).
+---
+ Core/Netplay/Mister/MnpBsxNet.cpp |  8 ++++----
+ Core/Netplay/Mister/MnpBsxNet.h   | 13 +++++++++----
+ 2 files changed, 13 insertions(+), 8 deletions(-)
+
+diff --git a/Core/Netplay/Mister/MnpBsxNet.cpp b/Core/Netplay/Mister/MnpBsxNet.cpp
+index fa9325b8..0eedaab7 100644
+--- a/Core/Netplay/Mister/MnpBsxNet.cpp
++++ b/Core/Netplay/Mister/MnpBsxNet.cpp
+@@ -335,9 +335,9 @@ bool MnpBsxNet::Stopping()
+ 	return _quit;
+ }
+ 
+-int MnpBsxNet::Get(const std::string& path, std::string* body)
++int MnpBsxNet::Get(const std::string& path, std::string* body, int timeoutMs)
+ {
+-	return HttpClient::Request(_host, _port, "GET", path, "", "", body, BODY_MAX, [this] { return Stopping(); });
++	return HttpClient::Request(_host, _port, "GET", path, "", "", body, BODY_MAX, [this] { return Stopping(); }, timeoutMs);
+ }
+ 
+ // Fetch: one fast channel from the server (on the thread)
+@@ -475,9 +475,9 @@ void MnpBsxNet::Run()
+ 			continue;
+ 		}
+ 		nextPoll = std::chrono::steady_clock::now() + std::chrono::milliseconds(_intervalMs);
+-		// the broadcast, with the player's name (the town's {online})
++		// the broadcast, with the player's name (the town's {online}) and how much is taken
+ 		std::string body;
+-		int code = Get("/bsx?" + KeyArg() + Who() + "&v=" + std::to_string(Version()), &body);
++		int code = Get("/bsx?" + KeyArg() + Who() + "&max=" + std::to_string(BODY_MAX) + "&v=" + std::to_string(Version()), &body, BROADCAST_MS);
+ 		uint32_t v = 0;
+ 		MnpBsxFiles fresh;
+ 		if(code == 200 && MnpBsxParse(body, &v, &fresh)) {
+diff --git a/Core/Netplay/Mister/MnpBsxNet.h b/Core/Netplay/Mister/MnpBsxNet.h
+index 63ea2ae7..e65b00fd 100644
+--- a/Core/Netplay/Mister/MnpBsxNet.h
++++ b/Core/Netplay/Mister/MnpBsxNet.h
+@@ -2,8 +2,8 @@
+ // the MiSTer's Main has it (Main_MiSTer support/snes/bsx_net.cpp, the MiSTer
+ // project's SPEC 16.4; this is that class without the member card's ticket).
+ //
+-// A thread asks the server's GET /bsx?key=<key>&v=<version> every 30 s and
+-// keeps the newest broadcast in memory: the same packet files as a SatData
++// A thread asks the server's GET /bsx?key=<key>&max=<BODY_MAX>&v=<version>
++// every 30 s and keeps the newest broadcast in memory: the same packet files as a SatData
+ // folder (BSXhhhh-N.bin), which BsxStream reads in place of the folder. A
+ // running program's fast channels ($3000-$3EFF) come from GET /bsx/ch when
+ // it asks for them, the live channels ($3F40-$3F4F) again every 250 ms while
+@@ -79,7 +79,12 @@ bool MnpBsxRtOfferParse(const std::vector<uint8_t>& file, MnpBsxRtOffer* out);
+ class MnpBsxNet
+ {
+ public:
+-	static constexpr size_t BODY_MAX = (4 << 20) + 4096;
++	// the largest /bsx body taken, as Main's: the server's broadcast of up to
++	// 16 MiB of files (a week of broadcasts with its 1 MB programs is about
++	// 7 MB) and 8 bytes each. Said to the server (max=BODY_MAX); one that is
++	// told nothing sends 4 MiB + 4 KiB at most, without the largest channels.
++	static constexpr size_t BODY_MAX = 17u << 20;
++	static constexpr int BROADCAST_MS = 60000;   // for all of it, as Main's requests
+ 	static constexpr uint16_t FAST_FIRST = 0x3000, FAST_LAST = 0x3EFF;
+ 	static constexpr size_t FAST_HELD = 64;
+ 	static constexpr unsigned FAST_RETRY_MS = 3000;
+@@ -171,7 +176,7 @@ private:
+ 
+ 	std::string KeyArg();
+ 	std::string Who();
+-	int Get(const std::string& path, std::string* body);
++	int Get(const std::string& path, std::string* body, int timeoutMs = 15000);
+ 	bool Stopping();
+ 	void Fetch(uint16_t lci);
+ 	void Run();
+-- 
+2.43.0
+

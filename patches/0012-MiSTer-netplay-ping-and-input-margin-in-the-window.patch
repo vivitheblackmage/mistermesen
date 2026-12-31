@@ -1,0 +1,295 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Mon, 02 Nov 2026 19:46:30 +0000
+Subject: [PATCH 12/13] MiSTer netplay: ping and input margin in the window
+
+The window shows, while connected: the round trip to the lobby server (REG ->
+OK, every 3 s), to the other player on a direct connection (PUNCH ->
+PUNCHACK, every 500 ms; the MiSTer answers them too), how many frames early the
+other player's input arrives (the margin, out of delay - 1) and how many times
+the game had to wait. Colours: green under 60 ms, orange under 120 ms, red
+above; the margin is green from 1 frame. Nothing changes on the wire. The test
+log has the same numbers every 2 seconds.
+---
+ Core/Netplay/Mister/MisterNetplay.cpp   | 27 ++++++++++++++++++++
+ Core/Netplay/Mister/MisterNetplay.h     |  9 ++++++-
+ Core/Netplay/Mister/MnpUdp.cpp          | 13 +++++++++-
+ Core/Netplay/Mister/MnpUdp.h            |  9 +++++++
+ InteropDLL/MisterNetplayApiWrapper.cpp  | 10 ++++++++
+ UI/Interop/MisterNetplayApi.cs          |  9 +++++++
+ UI/Windows/MisterNetplayWindow.axaml    |  7 +++++
+ UI/Windows/MisterNetplayWindow.axaml.cs | 34 +++++++++++++++++++++++++
+ 8 files changed, 116 insertions(+), 2 deletions(-)
+
+diff --git a/Core/Netplay/Mister/MisterNetplay.cpp b/Core/Netplay/Mister/MisterNetplay.cpp
+index b9f683f8..59de0fa9 100644
+--- a/Core/Netplay/Mister/MisterNetplay.cpp
++++ b/Core/Netplay/Mister/MisterNetplay.cpp
+@@ -119,6 +119,11 @@ void MisterNetplay::Message(const string& text)
+ 	if(_testLog) { fprintf(_testLog, "# %llu %s\n", (unsigned long long)now_ms(), text.c_str()); fflush(_testLog); }
+ }
+ 
++MisterNetplay::Stats MisterNetplay::GetStats()
++{
++	return Stats { _sSrvRtt, _sPeerRtt, _sDirect, _sViaServer, _sStalls, _sMargin10, _sDelay };
++}
++
+ string MisterNetplay::GetRomMd5()
+ {
+ 	netplay::LocalInfo li;
+@@ -208,6 +213,8 @@ bool MisterNetplay::Start(const MisterNetplayConfig& cfg)
+ 		Status();
+ 	}
+ 	_quit = false;
++	_sSrvRtt = -1; _sPeerRtt = -1; _sDirect = 0; _sViaServer = 0; _sStalls = 0; _sMargin10 = -1; _sDelay = 0;
++	_marginAvg = -1;
+ 	_running = true;
+ 	_emu->RegisterInputProvider(this);
+ 	_thread = std::thread([this]() { Run(); });
+@@ -352,6 +359,15 @@ bool MisterNetplay::SetInput(BaseControlDevice* device)
+ 			_frame++;
+ 			_cur1 = p1; _cur2 = p2;
+ 			PostLocal(_frame, local);
++			// margin: how many later frames of input are already here
++			{
++				uint8_t q1, q2;
++				int ahead = 0;
++				while(ahead < 16 && Fetch(_frame + 1 + ahead, &q1, &q2)) ahead++;
++				_marginAvg = _marginAvg < 0 ? (float)ahead : _marginAvg * 0.9f + ahead * 0.1f;
++				_sMargin10 = (int32_t)(_marginAvg * 10 + 0.5f);
++				_sStalls = _stalls;
++			}
+ 			_reloaded = false;
+ 			Status();
+ 			if(_testLog) {
+@@ -484,6 +500,7 @@ void MisterNetplay::Run()
+ 
+ 	uint32_t seenMsg = 0;
+ 	bool left = false;
++	uint64_t tStats = 0;
+ 	while(!_quit) {
+ 		uint64_t now = now_ms();
+ 		udp.Tick(now);
+@@ -514,6 +531,16 @@ void MisterNetplay::Run()
+ 		}
+ 
+ 		if(const char* n = udp.TakeNotice()) Message(n);
++		_sSrvRtt = udp.ServerRtt();
++		_sPeerRtt = udp.PeerRtt();
++		_sDirect = udp.Direct() ? 1 : 0;
++		_sViaServer = udp.ViaServer() ? 1 : 0;
++		_sDelay = s.delay();
++		if(_testLog && now - tStats >= 2000 && s.phase() == PH_RUN) {
++			tStats = now;
++			fprintf(_testLog, "# stats server=%d peer=%d direct=%d margin=%.1f stalls=%d delay=%d\n", (int)_sSrvRtt, (int)_sPeerRtt, (int)_sDirect, _sMargin10 / 10.0, (int)_sStalls, (int)_sDelay);
++			fflush(_testLog);
++		}
+ 		if(s.msg_seq() != seenMsg) {
+ 			seenMsg = s.msg_seq();
+ 			string m = s.message();
+diff --git a/Core/Netplay/Mister/MisterNetplay.h b/Core/Netplay/Mister/MisterNetplay.h
+index 0556d465..9dbdddf4 100644
+--- a/Core/Netplay/Mister/MisterNetplay.h
++++ b/Core/Netplay/Mister/MisterNetplay.h
+@@ -49,6 +49,11 @@ public:
+ 	string GetStatus();
+ 	string GetRomMd5();                           // md5 (hex) of the loaded NES game, "" when none
+ 
++	// Link quality for the UI: round trips in ms (-1 unknown), stalls, and how
++	// many frames of the other player's input are there before they are needed
++	struct Stats { int32_t serverRtt, peerRtt, direct, viaServer, stalls, margin10, delay; };
++	Stats GetStats();
++
+ 	bool SetInput(BaseControlDevice* device) override;
+ 	void ProcessNotification(ConsoleNotificationType type, void* parameter) override;
+ 
+@@ -100,7 +105,9 @@ private:
+ 	uint32_t _testPadSeed = 0;
+ 	FILE* _testLog = nullptr;
+ 	bool _quiet = false;
+-	bool _p2Polled = false;   // test log: player 2's controller was polled since the last tick
++	bool _p2Polled = false;
++	std::atomic<int32_t> _sSrvRtt { -1 }, _sPeerRtt { -1 }, _sDirect { 0 }, _sViaServer { 0 }, _sStalls { 0 }, _sMargin10 { -1 }, _sDelay { 0 };
++	float _marginAvg = -1;   // test log: player 2's controller was polled since the last tick
+ 	uint64_t _lastExit = 0;
+ 	IConsole* _lastConsole = nullptr;
+ };
+diff --git a/Core/Netplay/Mister/MnpUdp.cpp b/Core/Netplay/Mister/MnpUdp.cpp
+index 5a700df4..e3bb5588 100644
+--- a/Core/Netplay/Mister/MnpUdp.cpp
++++ b/Core/Netplay/Mister/MnpUdp.cpp
+@@ -189,6 +189,8 @@ void Udp::SendTo(const void* buf, size_t len, const NetAddr& to)
+ void Udp::RegisterNow(uint64_t now)
+ {
+ 	_tReg = now ? now : now_ms();
++	_tRegSent = _tReg;
++	_regPending = true;
+ 	SendTo(_reg.data(), _reg.size(), _srv);
+ }
+ 
+@@ -282,6 +284,12 @@ void Udp::ServerReply(const char* b, size_t n)
+ 	std::string f[8];
+ 	int k = split_fields(b, n, f, 8);
+ 	char text[96];
++	if(_regPending && k >= 1 && (f[0] == "OK" || f[0] == "ERR")) {
++		// the server answers a REG at once: the round trip to the server
++		uint64_t rtt = now_ms() - _tRegSent;
++		if(rtt < 3000) _srvRtt = Smooth(_srvRtt, rtt);
++		_regPending = false;
++	}
+ 	if(k >= 4 && f[0] == "OK") {
+ 		if(!_host && f[3].size() == 8 && f[3].find_first_not_of("0123456789abcdef") == std::string::npos && _room != f[3]) {
+ 			_room = f[3];
+@@ -325,7 +333,10 @@ void Udp::PunchPacket(const char* b, size_t n, const NetAddr& from)
+ 		if(_directOk && same_addr(from, _direct)) _tDirectRx = now_ms();
+ 		return;
+ 	}
+-	_tDirectRx = now_ms();
++	uint64_t t = now_ms();
++	_tDirectRx = t;
++	// a PUNCHACK answers our last PUNCH: the round trip to the other player
++	if(_tPunch && t - _tPunch < 2000) _peerRtt = Smooth(_peerRtt, t - _tPunch);
+ 	if(_directOk && same_addr(from, _direct)) return;
+ 	_direct = from;
+ 	_directOk = true;
+diff --git a/Core/Netplay/Mister/MnpUdp.h b/Core/Netplay/Mister/MnpUdp.h
+index dcdcc99b..83161df5 100644
+--- a/Core/Netplay/Mister/MnpUdp.h
++++ b/Core/Netplay/Mister/MnpUdp.h
+@@ -53,6 +53,10 @@ public:
+ 	const char* TakeNotice();   // an OSD message, once per change
+ 	const char* PeerName() const { return _peerName; }
+ 	bool Direct() const { return _directOk; }
++	// Round trip times in ms, -1 = not measured yet: to the server (REG -> OK)
++	// and to the other player on the direct path (PUNCH -> PUNCHACK)
++	int ServerRtt() const { return _srvRtt; }
++	int PeerRtt() const { return _directOk ? _peerRtt : -1; }
+ 	bool ViaServer() const { return _server; }
+ 
+ 	void send(const uint8_t* buf, size_t len) override;
+@@ -83,6 +87,11 @@ private:
+ 	char _token[17] = {}, _peerName[17] = {};
+ 	uint64_t _tPunch = 0, _tPunchStart = 0, _tDirectRx = 0;
+ 
++	int _srvRtt = -1, _peerRtt = -1;
++	uint64_t _tRegSent = 0;
++	bool _regPending = false;
++	static int Smooth(int avg, uint64_t sample) { int s = (int)sample; return avg < 0 ? s : (avg * 3 + s + 2) / 4; }
++
+ 	char _notice[96] = {};
+ 	uint32_t _noticeSeq = 0, _noticeShown = 0;
+ };
+diff --git a/InteropDLL/MisterNetplayApiWrapper.cpp b/InteropDLL/MisterNetplayApiWrapper.cpp
+index f237ac47..4ad8876a 100644
+--- a/InteropDLL/MisterNetplayApiWrapper.cpp
++++ b/InteropDLL/MisterNetplayApiWrapper.cpp
+@@ -40,6 +40,16 @@ extern "C"
+ 		snprintf(out, size, "%s", s.c_str());
+ 	}
+ 
++	// serverRtt, peerRtt, direct, viaServer, stalls, margin x10, delay (-1 = unknown)
++	DllExport void __stdcall MisterNetplayGetStats(int32_t* out, uint32_t count)
++	{
++		if(!out) return;
++		MisterNetplay::Stats s { -1, -1, 0, 0, 0, -1, 0 };
++		if(shared_ptr<MisterNetplay> np = MisterNetplay::Get()) s = np->GetStats();
++		int32_t v[7] = { s.serverRtt, s.peerRtt, s.direct, s.viaServer, s.stalls, s.margin10, s.delay };
++		for(uint32_t i = 0; i < count && i < 7; i++) out[i] = v[i];
++	}
++
+ 	DllExport void __stdcall MisterNetplayGetStatus(char* out, uint32_t size)
+ 	{
+ 		if(!out || !size) return;
+diff --git a/UI/Interop/MisterNetplayApi.cs b/UI/Interop/MisterNetplayApi.cs
+index 9f30e3e7..90c14ba0 100644
+--- a/UI/Interop/MisterNetplayApi.cs
++++ b/UI/Interop/MisterNetplayApi.cs
+@@ -31,6 +31,15 @@ namespace Mesen.Interop
+ 			return Utf8(buf);
+ 		}
+ 
++		[DllImport(DllPath)] private static extern void MisterNetplayGetStats([Out] Int32[] outStats, UInt32 count);
++		// Link quality: round trips in ms (-1 = unknown), direct/relayed, stalls, input margin in frames
++		public static (int serverRtt, int peerRtt, bool direct, bool viaServer, int stalls, double margin, int delay) GetStats()
++		{
++			Int32[] v = new Int32[7];
++			MisterNetplayGetStats(v, 7);
++			return (v[0], v[1], v[2] != 0, v[3] != 0, v[4], v[5] < 0 ? -1 : v[5] / 10.0, v[6]);
++		}
++
+ 		[DllImport(DllPath)] private static extern void MisterNetplayGetRomMd5(byte[] outMd5, UInt32 size);
+ 		// md5 of the loaded NES game (whole file, as the MiSTer computes it), or "" when none
+ 		public static string GetRomMd5()
+diff --git a/UI/Windows/MisterNetplayWindow.axaml b/UI/Windows/MisterNetplayWindow.axaml
+index 176b73c7..c66576ae 100644
+--- a/UI/Windows/MisterNetplayWindow.axaml
++++ b/UI/Windows/MisterNetplayWindow.axaml
+@@ -21,6 +21,13 @@
+ 				<StackPanel VerticalAlignment="Center">
+ 					<TextBlock Name="txtState" FontWeight="Bold" Text="Not playing" />
+ 					<TextBlock Name="txtStatus" TextWrapping="Wrap" Foreground="Gray" Text="" />
++					<!-- link quality while connected -->
++					<StackPanel Name="pnlLink" Orientation="Horizontal" Spacing="14" Margin="0,4,0,0" IsVisible="False">
++						<TextBlock Name="txtPingServer" ToolTip.Tip="Round trip to the lobby server" />
++						<TextBlock Name="txtPingPeer" ToolTip.Tip="Round trip to the other player (direct connection only)" />
++						<TextBlock Name="txtMargin" ToolTip.Tip="How many frames early the other player's input arrives. Above 0: smooth. Near 0: raise the delay (the host's Delay setting)." />
++						<TextBlock Name="txtStalls" ToolTip.Tip="Frames the game had to wait for the other player's input" />
++					</StackPanel>
+ 				</StackPanel>
+ 			</DockPanel>
+ 		</Border>
+diff --git a/UI/Windows/MisterNetplayWindow.axaml.cs b/UI/Windows/MisterNetplayWindow.axaml.cs
+index 5c99b066..deafdfef 100644
+--- a/UI/Windows/MisterNetplayWindow.axaml.cs
++++ b/UI/Windows/MisterNetplayWindow.axaml.cs
+@@ -127,6 +127,8 @@ namespace Mesen.Windows
+ 			this.GetControl<TextBlock>("txtStatus").Text = s;
+ 			this.GetControl<Ellipse>("dotStatus").Fill = color;
+ 
++			UpdateLink(active);
++
+ 			bool idle = !active && !_busy;
+ 			MisterNetplayRoom? sel = this.GetControl<ListBox>("lstRooms").SelectedItem as MisterNetplayRoom;
+ 			this.GetControl<Button>("btnJoin").IsEnabled = idle && sel != null && sel.State == "waiting";
+@@ -136,6 +138,38 @@ namespace Mesen.Windows
+ 			this.GetControl<Button>("btnStop").IsEnabled = active;
+ 		}
+ 
++		private static IBrush PingColor(int ms) => ms < 0 ? Brushes.Gray : ms < 60 ? Brushes.LimeGreen : ms < 120 ? Brushes.Orange : Brushes.IndianRed;
++
++		private void UpdateLink(bool active)
++		{
++			var st = MisterNetplayApi.GetStats();
++			bool show = active && (st.serverRtt >= 0 || st.margin >= 0);
++			this.GetControl<StackPanel>("pnlLink").IsVisible = show;
++			if(!show) return;
++
++			TextBlock srv = this.GetControl<TextBlock>("txtPingServer");
++			srv.IsVisible = st.viaServer;
++			srv.Text = st.serverRtt >= 0 ? $"Server: {st.serverRtt} ms" : "Server: -";
++			srv.Foreground = PingColor(st.serverRtt);
++
++			TextBlock peer = this.GetControl<TextBlock>("txtPingPeer");
++			if(st.peerRtt >= 0) {
++				peer.Text = $"Player: {st.peerRtt} ms";
++				peer.Foreground = PingColor(st.peerRtt);
++			} else {
++				peer.Text = st.viaServer ? "Player: through the server" : "Player: -";
++				peer.Foreground = Brushes.Gray;
++			}
++
++			TextBlock margin = this.GetControl<TextBlock>("txtMargin");
++			margin.Text = st.margin >= 0 ? $"Margin: {st.margin:0.0} of {Math.Max(st.delay - 1, 1)} frames" : "Margin: -";
++			margin.Foreground = st.margin < 0 ? Brushes.Gray : st.margin >= 1 ? Brushes.LimeGreen : st.margin >= 0.3 ? Brushes.Orange : Brushes.IndianRed;
++
++			TextBlock stalls = this.GetControl<TextBlock>("txtStalls");
++			stalls.Text = $"Waits: {st.stalls}";
++			stalls.Foreground = st.stalls == 0 ? Brushes.Gray : Brushes.Orange;
++		}
++
+ 		private void Busy(string text)
+ 		{
+ 			_busy = text.Length > 0;
+-- 
+2.43.0
+

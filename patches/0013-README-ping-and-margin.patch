@@ -1,0 +1,26 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Mon, 02 Nov 2026 19:46:30 +0000
+Subject: [PATCH 13/13] README: ping and margin
+---
+ README.md | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/README.md b/README.md
+index 07484fc9..e391e6b8 100644
+--- a/README.md
++++ b/README.md
+@@ -85,6 +85,10 @@ modification, not part of or endorsed by Mesen, MesenCE or MiSTer-devel.
+ 
+ ### Updates
+ 
++- **Ping and margin:** while connected, the window shows the round trip to the
++  server and to the other player (direct connection), how many frames early the
++  other player's input arrives, and how often the game had to wait. If the
++  margin goes to 0 and the waits climb, raise the delay.
+ - **Clearer netplay window:** a status bar, a room list that refreshes by
+   itself, and Join and Host that find and load the game by themselves (the
+   loaded game, the server's copy, recent games, a game folder, or a file you
+-- 
+2.43.0
+

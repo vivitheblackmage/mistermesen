@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Sat, 05 Dec 2026 13:21:01 +0000
+Subject: [PATCH 24/40] MiSTer netplay: SNES, CGRAM after a session's power
+ cycle as the MiSTer core leaves it after a reset
+
+The core clears CGRAM while it is held in reset to colour a = {a[6:0],
+a[7:0]} (rtl/PPU.vhd CGRAM_ADDR_CLR); Mesen fills it with its RAM power-on
+state. A game that shows a colour before writing it would show another one
+(and its frame CRC would differ). Done while MisterPowerOn::CoreTiming.
+---
+ Core/SNES/SnesPpu.cpp | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/Core/SNES/SnesPpu.cpp b/Core/SNES/SnesPpu.cpp
+index f4768166..35027cdb 100644
+--- a/Core/SNES/SnesPpu.cpp
++++ b/Core/SNES/SnesPpu.cpp
+@@ -21,6 +21,7 @@
+ #include "Utilities/HexUtilities.h"
+ #include "Utilities/Serializer.h"
+ #include "Netplay/Mister/MisterSnesCrc.h"
++#include "Netplay/Mister/MisterPowerOn.h"
+ 
+ SnesPpu::SnesPpu(Emulator* emu, SnesConsole* console)
+ {
+@@ -68,6 +69,13 @@ void SnesPpu::PowerOn()
+ 	for(int i = 0; i < SnesPpu::CgRamSize / 2; i++) {
+ 		_cgram[i] &= 0x7FFF;
+ 	}
++	if(MisterPowerOn::CoreTiming) {
++		//MiSTer netplay: CGRAM as the MiSTer SNES core leaves it after a reset (rtl/PPU.vhd CGRAM_ADDR_CLR:
++		//colour a is {a[6:0], a[7:0]}), in case a game shows a colour before it writes it
++		for(int i = 0; i < SnesPpu::CgRamSize / 2; i++) {
++			_cgram[i] = (uint16_t)(((i & 0x7F) << 8) | i);
++		}
++	}
+ 
+ 	_console->InitializeRam(_oamRam, SnesPpu::SpriteRamSize);
+ 
+-- 
+2.43.0
+

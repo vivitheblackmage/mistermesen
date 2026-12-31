@@ -1,0 +1,1094 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Sat, 28 Nov 2026 11:55:05 +0000
+Subject: [PATCH] MiSTer netplay: Satellaview, the BS-X's broadcast from the
+ netplay server as the MiSTer's Main has it (the town, a program's fast
+ channels, the live channels, answers on stream 2); a small HTTP client in
+ Utilities
+---
+ Core/Core.vcxproj                             |   4 +
+ Core/Netplay/Mister/MisterBsx.cpp             |  88 +++++++
+ Core/Netplay/Mister/MisterBsx.h               |  29 +++
+ Core/Netplay/Mister/MisterNetplay.cpp         |   7 +
+ Core/Netplay/Mister/MnpBsxNet.cpp             | 237 +++++++++++++++++
+ Core/Netplay/Mister/MnpBsxNet.h               |  80 ++++++
+ Core/SNES/Coprocessors/BSX/BsxSatellaview.cpp |   5 +-
+ Core/SNES/Coprocessors/BSX/BsxStream.cpp      |  41 +--
+ Core/SNES/Coprocessors/BSX/BsxStream.h        |   3 +-
+ InteropDLL/MisterNetplayApiWrapper.cpp        |   7 +
+ UI/Config/MisterNetplayConfig.cs              |   8 +
+ UI/Interop/MisterNetplayApi.cs                |   5 +
+ UI/Windows/MainWindow.axaml.cs                |   1 +
+ UI/Windows/MisterNetplayWindow.axaml          |   3 +-
+ UI/Windows/MisterNetplayWindow.axaml.cs       |   1 +
+ Utilities/HttpClient.cpp                      | 246 ++++++++++++++++++
+ Utilities/HttpClient.h                        |  24 ++
+ Utilities/Utilities.vcxproj                   |   2 +
+ 18 files changed, 771 insertions(+), 20 deletions(-)
+ create mode 100644 Core/Netplay/Mister/MisterBsx.cpp
+ create mode 100644 Core/Netplay/Mister/MisterBsx.h
+ create mode 100644 Core/Netplay/Mister/MnpBsxNet.cpp
+ create mode 100644 Core/Netplay/Mister/MnpBsxNet.h
+ create mode 100644 Utilities/HttpClient.cpp
+ create mode 100644 Utilities/HttpClient.h
+
+diff --git a/Core/Core.vcxproj b/Core/Core.vcxproj
+index 5368ed63..a47dd192 100644
+--- a/Core/Core.vcxproj
++++ b/Core/Core.vcxproj
+@@ -635,6 +635,8 @@
+     <ClInclude Include="Netplay\GameClient.h" />
+     <ClInclude Include="Netplay\Mister\MisterNetplay.h" />
+     <ClInclude Include="Netplay\Mister\MisterPowerOn.h" />
++    <ClInclude Include="Netplay\Mister\MisterBsx.h" />
++    <ClInclude Include="Netplay\Mister\MnpBsxNet.h" />
+     <ClInclude Include="Netplay\Mister\MnpMd5.h" />
+     <ClInclude Include="Netplay\Mister\MnpProto.h" />
+     <ClInclude Include="Netplay\Mister\MnpSession.h" />
+@@ -1035,6 +1037,8 @@
+     <ClCompile Include="Debugger\ExpressionEvaluator.cpp" />
+     <ClCompile Include="Netplay\GameClient.cpp" />
+     <ClCompile Include="Netplay\Mister\MisterNetplay.cpp" />
++    <ClCompile Include="Netplay\Mister\MisterBsx.cpp" />
++    <ClCompile Include="Netplay\Mister\MnpBsxNet.cpp" />
+     <ClCompile Include="Netplay\Mister\MnpMd5.cpp" />
+     <ClCompile Include="Netplay\Mister\MnpProto.cpp" />
+     <ClCompile Include="Netplay\Mister\MnpSession.cpp" />
+diff --git a/Core/Netplay/Mister/MisterBsx.cpp b/Core/Netplay/Mister/MisterBsx.cpp
+new file mode 100644
+index 00000000..f7eb0cb4
+--- /dev/null
++++ b/Core/Netplay/Mister/MisterBsx.cpp
+@@ -0,0 +1,88 @@
++#include "pch.h"
++#include "Netplay/Mister/MisterBsx.h"
++#include "Netplay/Mister/MnpBsxNet.h"
++#include "Shared/Emulator.h"
++#include "Shared/MessageManager.h"
++#include "SNES/SnesConsole.h"
++#include "SNES/BaseCartridge.h"
++#include "Utilities/HttpClient.h"
++#include <memory>
++#include <mutex>
++
++static std::mutex _bsxLock;
++static std::string _bsxServer, _bsxKey, _bsxName;
++static std::shared_ptr<MnpBsxNet> _bsxNet;
++static std::string _bsxNetFor;   // the server, key and name _bsxNet was made with
++
++static std::shared_ptr<MnpBsxNet> BsxNet()
++{
++	std::lock_guard<std::mutex> g(_bsxLock);
++	return _bsxNet;
++}
++
++void MisterBsx::SetServer(const std::string& server, const std::string& key, const std::string& name)
++{
++	std::lock_guard<std::mutex> g(_bsxLock);
++	_bsxServer = server;
++	_bsxKey = key;
++	_bsxName = name;
++}
++
++void MisterBsx::GameLoaded(Emulator* emu)
++{
++	bool bsx = false;
++	if(SnesConsole* c = dynamic_cast<SnesConsole*>(emu->GetConsole().get())) {
++		BaseCartridge* cart = c->GetCartridge();
++		bsx = cart && (cart->GetBsx() || cart->GetBsxMemoryPack());
++	}
++	std::shared_ptr<MnpBsxNet> old;
++	bool started = false;
++	{
++		std::lock_guard<std::mutex> g(_bsxLock);
++		std::string host;
++		uint16_t port = 0;
++		bool server = HttpClient::SplitHostPort(_bsxServer, &host, &port);
++		std::string want = bsx && server ? host + ":" + std::to_string(port) + "\n" + _bsxKey + "\n" + _bsxName : "";
++		if(want == _bsxNetFor && (_bsxNet != nullptr) == !want.empty()) return;   // (as it is)
++		old = _bsxNet;
++		_bsxNet.reset();
++		_bsxNetFor = want;
++		if(!want.empty()) {
++			_bsxNet = std::make_shared<MnpBsxNet>(host, port, _bsxKey, _bsxName);
++			started = true;
++		}
++	}
++	old.reset();   // (joins its thread, outside the lock)
++	if(started) MessageManager::DisplayMessage("Satellaview", "Broadcast from the netplay server");
++}
++
++void MisterBsx::Stop()
++{
++	std::shared_ptr<MnpBsxNet> old;
++	{
++		std::lock_guard<std::mutex> g(_bsxLock);
++		old = _bsxNet;
++		_bsxNet.reset();
++		_bsxNetFor.clear();
++	}
++}
++
++bool MisterBsx::Active()
++{
++	return BsxNet() != nullptr;
++}
++
++bool MisterBsx::File(uint16_t channel, int index, std::vector<uint8_t>& out)
++{
++	std::shared_ptr<MnpBsxNet> net = BsxNet();
++	if(!net) return false;
++	if(net->File(channel, index, out)) return true;
++	if(index == 0) net->Want(channel);   // a program's fast channel: fetched now (others are ignored)
++	return false;
++}
++
++void MisterBsx::Tuned(int stream, uint16_t channel)
++{
++	if(stream != 1 || !MnpBsxNet::VoteChannel(channel)) return;
++	if(std::shared_ptr<MnpBsxNet> net = BsxNet()) net->Vote(channel);
++}
+diff --git a/Core/Netplay/Mister/MisterBsx.h b/Core/Netplay/Mister/MisterBsx.h
+new file mode 100644
+index 00000000..068d110d
+--- /dev/null
++++ b/Core/Netplay/Mister/MisterBsx.h
+@@ -0,0 +1,29 @@
++// MisterBsx.h — Mesen's BS-X with the Satellaview broadcast of a MiSTer
++// netplay-server (the MiSTer project's SPEC 16.4), as the MiSTer's Main has
++// it: the town, its programs' fast channels, the live channels (the quiz,
++// the boss fight) and the answers. The MiSTer netplay window gives the
++// server, key and name (SetServer); while a BS-X game runs (Mesen's BS-X
++// cart) and a server is set, BsxStream takes its channels' files from
++// MnpBsxNet instead of the Satellaview folder, and stream 2 tuned to an
++// answer channel ($2000-$2FFF) sends the answer.
++#pragma once
++#include <cstdint>
++#include <string>
++#include <vector>
++
++class Emulator;
++
++class MisterBsx
++{
++public:
++	static void SetServer(const std::string& server, const std::string& key, const std::string& name);
++	static void GameLoaded(Emulator* emu);   // a BS-X game: its broadcast from the server (one set); any other: none
++	static void Stop();
++	static bool Active();                    // the server's broadcast is in use
++	// channel's file index (as SatData's BSXhhhh-index.bin): false when the
++	// server has none (yet); a program's fast channel is fetched for next time
++	static bool File(uint16_t channel, int index, std::vector<uint8_t>& out);
++	// stream 0 or 1 tuned to channel (its high byte written, as the MiSTer's
++	// core counts a tune): stream 1 on an answer channel sends it
++	static void Tuned(int stream, uint16_t channel);
++};
+diff --git a/Core/Netplay/Mister/MisterNetplay.cpp b/Core/Netplay/Mister/MisterNetplay.cpp
+index 20775264..09f50a8e 100644
+--- a/Core/Netplay/Mister/MisterNetplay.cpp
++++ b/Core/Netplay/Mister/MisterNetplay.cpp
+@@ -12,6 +12,7 @@
+ #include "SNES/SnesConsole.h"
+ #include "SNES/BaseCartridge.h"
+ #include "Netplay/Mister/MisterPowerOn.h"
++#include "Netplay/Mister/MisterBsx.h"
+ #include "Utilities/FolderUtilities.h"
+ #include "Utilities/VirtualFile.h"
+ #include <stdio.h>
+@@ -95,6 +96,10 @@ void MisterNetplay::Init(Emulator* emu)
+ 	emu->GetNotificationManager()->RegisterNotificationListener(_instance);
+ 	string env = GetEnv("MESEN_NETPLAY");
+ 	if(!env.empty() && ParseConfig(env, _autoCfg)) _autoStart = true;
++	// MESEN_BSX="server=host:port;key=;name=" (tests): the BS-X's broadcast
++	// from that server without the UI
++	MisterNetplayConfig bsx;
++	if(ParseConfig(GetEnv("MESEN_BSX"), bsx)) MisterBsx::SetServer(bsx.server, bsx.key, bsx.name);
+ }
+ 
+ shared_ptr<MisterNetplay> MisterNetplay::Get()
+@@ -104,6 +109,7 @@ shared_ptr<MisterNetplay> MisterNetplay::Get()
+ 
+ void MisterNetplay::Shutdown()
+ {
++	MisterBsx::Stop();
+ 	if(_instance) _instance->Stop();
+ 	_instance.reset();
+ }
+@@ -189,6 +195,7 @@ string MisterNetplay::GetStatus()
+ void MisterNetplay::ProcessNotification(ConsoleNotificationType type, void* parameter)
+ {
+ 	if(type != ConsoleNotificationType::GameLoaded) return;
++	MisterBsx::GameLoaded(_emu);   // a BS-X game: the netplay server's broadcast
+ 	if(!_solo.empty() && !_running) { _emu->RegisterInputProvider(this); return; }   // (the solo test)
+ 	if(_testLog) { fprintf(_testLog, "# notify GameLoaded running=%d console=%p\n", (int)_running.load(), (void*)_emu->GetConsole().get()); fflush(_testLog); }
+ 	if(_running) {
+diff --git a/Core/Netplay/Mister/MnpBsxNet.cpp b/Core/Netplay/Mister/MnpBsxNet.cpp
+new file mode 100644
+index 00000000..0c1892c5
+--- /dev/null
++++ b/Core/Netplay/Mister/MnpBsxNet.cpp
+@@ -0,0 +1,237 @@
++#include "pch.h"
++#include "Netplay/Mister/MnpBsxNet.h"
++#include "Utilities/HttpClient.h"
++#include <string.h>
++
++static uint32_t BsxLe32(const uint8_t* p) { return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
++static uint16_t BsxLe16(const uint8_t* p) { return (uint16_t)(p[0] | p[1] << 8); }
++
++bool MnpBsxParse(const std::string& body, uint32_t* version, MnpBsxFiles* out)
++{
++	const uint8_t* p = (const uint8_t*)body.data();
++	size_t len = body.size();
++	if(len < 10 || memcmp(p, "BSX1", 4)) return false;
++	uint32_t v = BsxLe32(p + 4);
++	unsigned count = BsxLe16(p + 8);
++	size_t at = 10;
++	MnpBsxFiles files;
++	for(unsigned i = 0; i < count; i++) {
++		if(len - at < 8) return false;
++		uint16_t lci = BsxLe16(p + at), n = BsxLe16(p + at + 2);
++		uint32_t flen = BsxLe32(p + at + 4);
++		at += 8;
++		if(flen == 0 || flen > len - at) return false;
++		files[MnpBsxKey(lci, n)].assign(p + at, p + at + flen);
++		at += flen;
++	}
++	if(at != len || !v) return false;
++	*version = v;
++	out->swap(files);
++	return true;
++}
++
++MnpBsxNet::MnpBsxNet(const std::string& host, uint16_t port, const std::string& key, const std::string& name, unsigned intervalMs)
++	: _host(host), _key(key.empty() ? "-" : key), _name(name), _port(port), _intervalMs(intervalMs)
++{
++	_thr = std::thread([this] { Run(); });
++}
++
++MnpBsxNet::~MnpBsxNet()
++{
++	{
++		std::lock_guard<std::mutex> g(_mtx);
++		_quit = true;
++	}
++	_cv.notify_all();
++	if(_thr.joinable()) _thr.join();
++}
++
++std::string MnpBsxNet::KeyArg()
++{
++	return "key=" + HttpClient::UrlEncode(_key);
++}
++
++// the player in a request: the name (no member card's ticket here)
++std::string MnpBsxNet::Who()
++{
++	return _name.empty() ? "" : "&name=" + HttpClient::UrlEncode(_name);
++}
++
++uint32_t MnpBsxNet::Version()
++{
++	std::lock_guard<std::mutex> g(_mtx);
++	return _ver;
++}
++
++bool MnpBsxNet::File(uint16_t lci, int n, std::vector<uint8_t>& out)
++{
++	if(Live(lci)) {
++		bool wake;
++		{
++			std::lock_guard<std::mutex> g(_mtx);
++			wake = _liveLci != lci;
++			_liveLci = lci;
++			_liveAsked = std::chrono::steady_clock::now();
++			auto it = _liveData.find(lci);
++			if(n == 0 && it != _liveData.end()) {
++				out = it->second;
++				return true;
++			}
++		}
++		if(wake) _cv.notify_all();
++		return false;
++	}
++	std::lock_guard<std::mutex> g(_mtx);
++	auto it = _files.find(MnpBsxKey(lci, n));
++	if(it != _files.end()) {
++		out = it->second;
++		return true;
++	}
++	if(n == 0 && Fast(lci)) {
++		auto c = _chans.find(lci);
++		if(c != _chans.end()) {
++			out = c->second;
++			return true;
++		}
++	}
++	return false;
++}
++
++void MnpBsxNet::Want(uint16_t lci)
++{
++	if(!Fast(lci)) return;
++	{
++		std::lock_guard<std::mutex> g(_mtx);
++		if(_chans.count(lci)) return;
++		for(uint16_t w : _wanted) {
++			if(w == lci) return;
++		}
++		auto r = _refused.find(lci);
++		if(r != _refused.end() && std::chrono::steady_clock::now() < r->second) return;
++		_wanted.push_back(lci);
++	}
++	_cv.notify_all();
++}
++
++void MnpBsxNet::Vote(uint16_t ch)
++{
++	if(!VoteChannel(ch)) return;
++	{
++		std::lock_guard<std::mutex> g(_mtx);
++		if(_votes.size() >= VOTES_QUEUED) return;
++		_votes.push_back(ch);
++	}
++	_cv.notify_all();
++}
++
++bool MnpBsxNet::Stopping()
++{
++	std::lock_guard<std::mutex> g(_mtx);
++	return _quit;
++}
++
++int MnpBsxNet::Get(const std::string& path, std::string* body)
++{
++	return HttpClient::Request(_host, _port, "GET", path, "", "", body, BODY_MAX, [this] { return Stopping(); });
++}
++
++// Fetch: one fast channel from the server (on the thread)
++void MnpBsxNet::Fetch(uint16_t lci)
++{
++	std::string body;
++	int code = Get("/bsx/ch?" + KeyArg() + "&lci=" + std::to_string(lci), &body);
++	uint32_t v = 0;
++	MnpBsxFiles got;
++	std::lock_guard<std::mutex> g(_mtx);
++	auto it = got.end();
++	if(code == 200 && MnpBsxParse(body, &v, &got) && (it = got.find(MnpBsxKey(lci, 0))) != got.end()) {
++		_chans[lci].swap(it->second);
++		_chanOrder.push_back(lci);
++		while(_chanOrder.size() > FAST_HELD) {
++			_chans.erase(_chanOrder.front());
++			_chanOrder.pop_front();
++		}
++		_refused.erase(lci);
++	} else {
++		_refused[lci] = std::chrono::steady_clock::now() + std::chrono::milliseconds(FAST_RETRY_MS);
++	}
++}
++
++void MnpBsxNet::Run()
++{
++	auto nextPoll = std::chrono::steady_clock::now();
++	auto nextLive = nextPoll;
++	while(!Stopping()) {
++		// the fast channels a program asked for, before anything else
++		for(;;) {
++			uint16_t lci;
++			{
++				std::lock_guard<std::mutex> g(_mtx);
++				if(_wanted.empty() || _quit) break;
++				lci = _wanted.front();
++			}
++			Fetch(lci);
++			std::lock_guard<std::mutex> g(_mtx);
++			_wanted.pop_front();
++		}
++		// the answers to polls, quizzes and the boss fight
++		for(;;) {
++			uint16_t ch;
++			{
++				std::lock_guard<std::mutex> g(_mtx);
++				if(_votes.empty() || _quit) break;
++				ch = _votes.front();
++				_votes.pop_front();
++			}
++			std::string body;
++			HttpClient::Request(_host, _port, "POST", "/bsx/vote?" + KeyArg() + "&ch=" + std::to_string(ch) + Who(), "",
++				"application/x-www-form-urlencoded", &body, 4096, [this] { return Stopping(); });
++		}
++		// a live channel, again and again while it is read
++		auto now = std::chrono::steady_clock::now();
++		uint16_t lci = 0;
++		{
++			std::lock_guard<std::mutex> g(_mtx);
++			if(_liveLci && now - _liveAsked < std::chrono::milliseconds(LIVE_IDLE_MS) && now >= nextLive) {
++				lci = _liveLci;
++			} else if(_liveLci && now - _liveAsked >= std::chrono::milliseconds(LIVE_IDLE_MS)) {
++				_liveLci = 0;
++			}
++		}
++		if(lci) {
++			nextLive = now + std::chrono::milliseconds(LIVE_MS);
++			std::string body;
++			int code = Get("/bsx/ch?" + KeyArg() + "&lci=" + std::to_string(lci) + Who(), &body);
++			uint32_t v = 0;
++			MnpBsxFiles got;
++			std::lock_guard<std::mutex> g(_mtx);
++			auto it = got.end();
++			if(code == 200 && MnpBsxParse(body, &v, &got) && (it = got.find(MnpBsxKey(lci, 0))) != got.end()) {
++				_liveData[lci].swap(it->second);
++			}
++		}
++		if(std::chrono::steady_clock::now() < nextPoll) {
++			std::unique_lock<std::mutex> lk(_mtx);
++			auto until = nextPoll;
++			if(_liveLci && nextLive < until) until = nextLive;
++			_cv.wait_until(lk, until, [this] { return _quit || !_wanted.empty() || !_votes.empty(); });
++			continue;
++		}
++		nextPoll = std::chrono::steady_clock::now() + std::chrono::milliseconds(_intervalMs);
++		// the broadcast, with the player's name (the town's {online})
++		std::string body;
++		int code = Get("/bsx?" + KeyArg() + Who() + "&v=" + std::to_string(Version()), &body);
++		uint32_t v = 0;
++		MnpBsxFiles fresh;
++		if(code == 200 && MnpBsxParse(body, &v, &fresh)) {
++			std::lock_guard<std::mutex> g(_mtx);
++			_files.swap(fresh);
++			_ver = v;
++			_chans.clear();   // a program from the older broadcast fetches its own again
++			_chanOrder.clear();
++		} else if(code < 0 || code >= 400) {
++			// no answer, or refused: asked again sooner than the interval
++			nextPoll = std::chrono::steady_clock::now() + std::chrono::milliseconds(_ver ? _intervalMs : 3000);
++		}
++	}
++}
+diff --git a/Core/Netplay/Mister/MnpBsxNet.h b/Core/Netplay/Mister/MnpBsxNet.h
+new file mode 100644
+index 00000000..9439da1e
+--- /dev/null
++++ b/Core/Netplay/Mister/MnpBsxNet.h
+@@ -0,0 +1,80 @@
++// MnpBsxNet.h — the Satellaview broadcast from a MiSTer netplay-server, as
++// the MiSTer's Main has it (Main_MiSTer support/snes/bsx_net.cpp, the MiSTer
++// project's SPEC 16.4; this is that class without the member card's ticket).
++//
++// A thread asks the server's GET /bsx?key=<key>&v=<version> every 30 s and
++// keeps the newest broadcast in memory: the same packet files as a SatData
++// folder (BSXhhhh-N.bin), which BsxStream reads in place of the folder. A
++// running program's fast channels ($3000-$3EFF) come from GET /bsx/ch when
++// it asks for them, the live channels ($3F40-$3F4F) again every 250 ms while
++// they are read, and an answer channel ($2000-$2FFF) tuned on stream 2 goes
++// to POST /bsx/vote. The thread touches only its sockets and this store.
++#pragma once
++#include <chrono>
++#include <condition_variable>
++#include <cstdint>
++#include <deque>
++#include <map>
++#include <mutex>
++#include <string>
++#include <thread>
++#include <vector>
++
++typedef std::map<uint32_t, std::vector<uint8_t>> MnpBsxFiles;   // key: lci << 16 | n
++
++// The /bsx body: "BSX1", version (u32), number of files (u16), then per file
++// the logical channel (u16), the packet number (u16), the length (u32) and
++// the bytes, little-endian. False for anything else (and nothing changed).
++bool MnpBsxParse(const std::string& body, uint32_t* version, MnpBsxFiles* files);
++inline uint32_t MnpBsxKey(uint16_t lci, int n) { return (uint32_t)lci << 16 | (uint16_t)n; }
++
++class MnpBsxNet
++{
++public:
++	static constexpr size_t BODY_MAX = (4 << 20) + 4096;
++	static constexpr uint16_t FAST_FIRST = 0x3000, FAST_LAST = 0x3EFF;
++	static constexpr size_t FAST_HELD = 64;
++	static constexpr unsigned FAST_RETRY_MS = 3000;
++	static constexpr uint16_t VOTE_FIRST = 0x2000, VOTE_LAST = 0x2FFF;
++	static constexpr size_t VOTES_QUEUED = 8;
++	static constexpr uint16_t LIVE_FIRST = 0x3F40, LIVE_LAST = 0x3F4F;
++	static constexpr unsigned LIVE_MS = 250, LIVE_IDLE_MS = 3000;
++
++	static bool Fast(uint16_t lci) { return lci >= FAST_FIRST && lci <= FAST_LAST; }
++	static bool VoteChannel(uint16_t ch) { return ch >= VOTE_FIRST && ch <= VOTE_LAST; }
++	static bool Live(uint16_t lci) { return lci >= LIVE_FIRST && lci <= LIVE_LAST; }
++
++	MnpBsxNet(const std::string& host, uint16_t port, const std::string& key, const std::string& name, unsigned intervalMs = 30000);
++	~MnpBsxNet();   // stops and joins the thread
++
++	uint32_t Version();   // 0 until the first broadcast has arrived
++	// channel lci's file n: the broadcast's, a fast channel fetched, a live
++	// channel's newest (n 0); false when there is none (yet)
++	bool File(uint16_t lci, int n, std::vector<uint8_t>& out);
++	void Want(uint16_t lci);   // a fast channel: fetch it now
++	void Vote(uint16_t ch);    // an answer channel: send it
++
++private:
++	std::string _host, _key, _name;
++	uint16_t _port;
++	unsigned _intervalMs;
++	std::mutex _mtx;
++	std::condition_variable _cv;
++	bool _quit = false;
++	uint32_t _ver = 0;
++	MnpBsxFiles _files;
++	std::map<uint16_t, std::vector<uint8_t>> _chans;
++	std::deque<uint16_t> _chanOrder, _wanted, _votes;
++	std::map<uint16_t, std::chrono::steady_clock::time_point> _refused;
++	std::map<uint16_t, std::vector<uint8_t>> _liveData;
++	uint16_t _liveLci = 0;
++	std::chrono::steady_clock::time_point _liveAsked;
++	std::thread _thr;
++
++	std::string KeyArg();
++	std::string Who();
++	int Get(const std::string& path, std::string* body);
++	bool Stopping();
++	void Fetch(uint16_t lci);
++	void Run();
++};
+diff --git a/Core/SNES/Coprocessors/BSX/BsxSatellaview.cpp b/Core/SNES/Coprocessors/BSX/BsxSatellaview.cpp
+index 5df7980c..1affd98e 100644
+--- a/Core/SNES/Coprocessors/BSX/BsxSatellaview.cpp
++++ b/Core/SNES/Coprocessors/BSX/BsxSatellaview.cpp
+@@ -1,4 +1,5 @@
+ #include "pch.h"
++#include "Netplay/Mister/MisterBsx.h"
+ #include "SNES/Coprocessors/BSX/BsxSatellaview.h"
+ #include "SNES/SnesConsole.h"
+ #include "SNES/SnesMemoryManager.h"
+@@ -78,12 +79,12 @@ void BsxSatellaview::Write(uint32_t addr, uint8_t value)
+ 
+ 		switch(addr) {
+ 			case 0x2188: _stream[0].SetChannelLow(value); break;
+-			case 0x2189: _stream[0].SetChannelHigh(value); break;
++			case 0x2189: _stream[0].SetChannelHigh(value); MisterBsx::Tuned(0, _stream[0].GetChannel()); break;
+ 			case 0x218B: _stream[0].SetPrefixLatch(value); break;
+ 			case 0x218C: _stream[0].SetDataLatch(value); break;
+ 
+ 			case 0x218E: _stream[1].SetChannelLow(value); break;
+-			case 0x218F: _stream[1].SetChannelHigh(value); break;
++			case 0x218F: _stream[1].SetChannelHigh(value); MisterBsx::Tuned(1, _stream[1].GetChannel()); break;
+ 			case 0x2191: _stream[1].SetPrefixLatch(value); break;
+ 			case 0x2192: _stream[1].SetDataLatch(value); break;
+ 
+diff --git a/Core/SNES/Coprocessors/BSX/BsxStream.cpp b/Core/SNES/Coprocessors/BSX/BsxStream.cpp
+index bd05af74..66ec4e16 100644
+--- a/Core/SNES/Coprocessors/BSX/BsxStream.cpp
++++ b/Core/SNES/Coprocessors/BSX/BsxStream.cpp
+@@ -5,6 +5,7 @@
+ #include "Utilities/FolderUtilities.h"
+ #include "Utilities/HexUtilities.h"
+ #include "Utilities/Serializer.h"
++#include "Netplay/Mister/MisterBsx.h"
+ 
+ BsxStream::BsxStream()
+ {
+@@ -15,7 +16,8 @@ void BsxStream::Reset(SnesConsole* console, int64_t resetDate)
+ 	_console = console;
+ 	_memoryManager = console->GetMemoryManager();
+ 
+-	_file.close();
++	_fileData.clear();
++	_hasFile = false;
+ 
+ 	_channel = 0;
+ 	_prefix = 0;
+@@ -67,10 +69,26 @@ bool BsxStream::FillQueues()
+ 
+ void BsxStream::OpenStreamFile()
+ {
+-	_file.close();
++	_fileData.clear();
++	if(MisterBsx::Active()) {
++		// the MiSTer netplay server's broadcast (MiSTer netplay window's server)
++		_hasFile = MisterBsx::File(_activeChannel, _activeFileIndex, _fileData) && !_fileData.empty();
++		return;
++	}
+ 	string filename = "BSX" + HexUtilities::ToHex(_activeChannel) + "-" + std::to_string(_activeFileIndex) + ".bin";
+ 	string folder = FolderUtilities::CombinePath(FolderUtilities::GetHomeFolder(), "Satellaview");
+-	_file.open(FolderUtilities::CombinePath(folder, filename), ios::binary);
++	ifstream file(FolderUtilities::CombinePath(folder, filename), ios::binary);
++	_hasFile = false;
++	if(file) {
++		file.seekg(0, ios::end);
++		std::streamoff size = file.tellg();
++		file.seekg(0, ios::beg);
++		if(size > 0) {
++			_fileData.resize((size_t)size);
++			file.read((char*)_fileData.data(), size);
++			_hasFile = true;
++		}
++	}
+ }
+ 
+ bool BsxStream::LoadStreamFile()
+@@ -80,11 +98,9 @@ bool BsxStream::LoadStreamFile()
+ 
+ 	OpenStreamFile();
+ 
+-	if(_file) {
++	if(_hasFile) {
+ 		_firstPacket = true;
+-		_file.seekg(0, ios::end);
+-		_queueLength = (uint16_t)std::ceil(_file.tellg() / 22.0);
+-		_file.seekg(0, ios::beg);
++		_queueLength = (uint16_t)std::ceil(_fileData.size() / 22.0);
+ 		_fileIndex++;
+ 		return true;
+ 	} else {
+@@ -159,11 +175,9 @@ uint8_t BsxStream::GetData()
+ 		if(_channel == 0) {
+ 			//Return Time
+ 			_data = GetTime();
+-		} else if(_file) {
++		} else if(_hasFile) {
+ 			//Read byte from stream file
+-			char byte;
+-			_file.get(byte);
+-			_data = (uint8_t)byte;
++			_data = _fileOffset < _fileData.size() ? _fileData[_fileOffset] : 0;
+ 		}
+ 
+ 		_fileOffset++;
+@@ -279,10 +293,5 @@ void BsxStream::Serialize(Serializer& s)
+ 	if(!s.IsSaving()) {
+ 		InitTimeStruct();
+ 		OpenStreamFile();
+-
+-		if(_file) {
+-			//Seek back to the previous location
+-			_file.seekg(_fileOffset, ios::beg);
+-		}
+ 	}
+ }
+diff --git a/Core/SNES/Coprocessors/BSX/BsxStream.h b/Core/SNES/Coprocessors/BSX/BsxStream.h
+index cb9bb960..7d67cd44 100644
+--- a/Core/SNES/Coprocessors/BSX/BsxStream.h
++++ b/Core/SNES/Coprocessors/BSX/BsxStream.h
+@@ -11,7 +11,8 @@ private:
+ 	SnesConsole* _console;
+ 	SnesMemoryManager* _memoryManager;
+ 
+-	ifstream _file;
++	vector<uint8_t> _fileData;   // the stream file being read: the Satellaview folder's, or the netplay server's (MisterBsx)
++	bool _hasFile = false;
+ 	tm _tm = {};
+ 
+ 	uint16_t _channel = 0;
+diff --git a/InteropDLL/MisterNetplayApiWrapper.cpp b/InteropDLL/MisterNetplayApiWrapper.cpp
+index 4ad8876a..771d42c0 100644
+--- a/InteropDLL/MisterNetplayApiWrapper.cpp
++++ b/InteropDLL/MisterNetplayApiWrapper.cpp
+@@ -1,5 +1,6 @@
+ #include "Common.h"
+ #include "Core/Netplay/Mister/MisterNetplay.h"
++#include "Core/Netplay/Mister/MisterBsx.h"
+ 
+ // NES netplay compatible with MiSTer (see Core/Netplay/Mister/MisterNetplay.h)
+ extern "C"
+@@ -21,6 +22,12 @@ extern "C"
+ 		return np->Start(c);
+ 	}
+ 
++	// the BS-X's broadcast from this netplay server (MisterBsx): taken at the next BS-X game load
++	DllExport void __stdcall MisterBsxSetServer(char* server, char* key, char* name)
++	{
++		MisterBsx::SetServer(server ? server : "", key ? key : "", name ? name : "");
++	}
++
+ 	DllExport void __stdcall MisterNetplayStop()
+ 	{
+ 		if(shared_ptr<MisterNetplay> np = MisterNetplay::Get()) np->Stop();
+diff --git a/UI/Config/MisterNetplayConfig.cs b/UI/Config/MisterNetplayConfig.cs
+index fb2e114b..2160d59b 100644
+--- a/UI/Config/MisterNetplayConfig.cs
++++ b/UI/Config/MisterNetplayConfig.cs
+@@ -1,3 +1,4 @@
++using Mesen.Interop;
+ using ReactiveUI.Fody.Helpers;
+ using System;
+ 
+@@ -14,5 +15,12 @@ namespace Mesen.Config
+ 		[Reactive] public UInt16 Port { get; set; } = 7845;      // direct IP: the host's UDP port
+ 		[Reactive] public string JoinAddress { get; set; } = ""; // direct IP: the host's address
+ 		[Reactive] public string GameFolder { get; set; } = "";  // searched for a room's game (same md5)
++		[Reactive] public bool Satellaview { get; set; } = true; // the BS-X's broadcast from the server (Core/Netplay/Mister/MisterBsx)
++
++		// the BS-X's broadcast from this server (none: the Satellaview folder), taken at the next BS-X load
++		public void ApplyBsx()
++		{
++			MisterNetplayApi.MisterBsxSetServer(Satellaview ? Server.Trim() : "", Key.Trim(), Name.Trim());
++		}
+ 	}
+ }
+diff --git a/UI/Interop/MisterNetplayApi.cs b/UI/Interop/MisterNetplayApi.cs
+index 90c14ba0..f6c299a5 100644
+--- a/UI/Interop/MisterNetplayApi.cs
++++ b/UI/Interop/MisterNetplayApi.cs
+@@ -21,6 +21,11 @@ namespace Mesen.Interop
+ 			byte delay
+ 		);
+ 		[DllImport(DllPath)] public static extern void MisterNetplayStop();
++		[DllImport(DllPath)] public static extern void MisterBsxSetServer(
++			[MarshalAs(UnmanagedType.LPUTF8Str)] string server,
++			[MarshalAs(UnmanagedType.LPUTF8Str)] string key,
++			[MarshalAs(UnmanagedType.LPUTF8Str)] string name
++		);
+ 		[DllImport(DllPath)][return: MarshalAs(UnmanagedType.I1)] public static extern bool MisterNetplayIsActive();
+ 
+ 		[DllImport(DllPath)] private static extern void MisterNetplayGetStatus(byte[] outStatus, UInt32 size);
+diff --git a/UI/Windows/MainWindow.axaml.cs b/UI/Windows/MainWindow.axaml.cs
+index 4f0728ea..2c0e19ea 100644
+--- a/UI/Windows/MainWindow.axaml.cs
++++ b/UI/Windows/MainWindow.axaml.cs
+@@ -258,6 +258,7 @@ namespace Mesen.Windows
+ 				_model.Init(this);
+ 
+ 				ConfigManager.Config.ApplyConfig();
++				ConfigManager.Config.MisterNetplay.ApplyBsx();   // (the BS-X's broadcast from the MiSTer netplay server)
+ 
+ 				if(ConfigManager.Config.Preferences.OverrideGameFolder && Directory.Exists(ConfigManager.Config.Preferences.GameFolder)) {
+ 					EmuApi.AddKnownGameFolder(ConfigManager.Config.Preferences.GameFolder);
+diff --git a/UI/Windows/MisterNetplayWindow.axaml b/UI/Windows/MisterNetplayWindow.axaml
+index a62408fd..4ffbdaaa 100644
+--- a/UI/Windows/MisterNetplayWindow.axaml
++++ b/UI/Windows/MisterNetplayWindow.axaml
+@@ -34,7 +34,7 @@
+ 
+ 		<!-- First-time setup -->
+ 		<Expander DockPanel.Dock="Top" Name="expSettings" Header="Server and player" HorizontalAlignment="Stretch" Margin="0,0,0,8">
+-			<Grid ColumnDefinitions="Auto,2*,Auto,1*" RowDefinitions="Auto,Auto,Auto,Auto">
++			<Grid ColumnDefinitions="Auto,2*,Auto,1*" RowDefinitions="Auto,Auto,Auto,Auto,Auto">
+ 				<TextBlock Grid.Row="0" Grid.Column="0" Text="Server" VerticalAlignment="Center" Margin="0,0,6,0" />
+ 				<TextBox Grid.Row="0" Grid.Column="1" Text="{Binding Server}" Watermark="address:7845" />
+ 				<TextBlock Grid.Row="0" Grid.Column="2" Text="Key" VerticalAlignment="Center" Margin="10,0,6,0" />
+@@ -52,6 +52,7 @@
+ 				</DockPanel>
+ 
+ 				<CheckBox Grid.Row="3" Grid.Column="1" Grid.ColumnSpan="3" IsChecked="{Binding Direct}" Content="Connect directly to the other player when possible" Margin="0,4,0,0" />
++				<CheckBox Grid.Row="4" Grid.Column="1" Grid.ColumnSpan="3" IsChecked="{Binding Satellaview}" Content="Satellaview: the BS-X town from this server" Margin="0,4,0,0" ToolTip.Tip="Load the BS-X BIOS (or a BS game) after setting the server: its broadcast comes from the server instead of the Satellaview folder." />
+ 			</Grid>
+ 		</Expander>
+ 
+diff --git a/UI/Windows/MisterNetplayWindow.axaml.cs b/UI/Windows/MisterNetplayWindow.axaml.cs
+index a7bb2790..c8f8ac42 100644
+--- a/UI/Windows/MisterNetplayWindow.axaml.cs
++++ b/UI/Windows/MisterNetplayWindow.axaml.cs
+@@ -66,6 +66,7 @@ namespace Mesen.Windows
+ 			_instance = new MisterNetplayWindow() { DataContext = ConfigManager.Config.MisterNetplay };
+ 			_instance.Closed += (s, e) => {
+ 				ConfigManager.Config.Save();
++				ConfigManager.Config.MisterNetplay.ApplyBsx();
+ 				_instance = null;
+ 			};
+ 			_instance.ShowCentered((Control)owner);
+diff --git a/Utilities/HttpClient.cpp b/Utilities/HttpClient.cpp
+new file mode 100644
+index 00000000..7332a11d
+--- /dev/null
++++ b/Utilities/HttpClient.cpp
+@@ -0,0 +1,246 @@
++#include "pch.h"
++#ifdef _WIN32
++#include <winsock2.h>
++#include <ws2tcpip.h>
++#pragma comment(lib, "ws2_32.lib")
++typedef int socklen_t;
++#define H_CLOSE(fd) closesocket((SOCKET)(fd))
++#define H_BAD ((intptr_t)INVALID_SOCKET)
++#define H_FD(fd) ((SOCKET)(fd))
++#define H_NOSIGNAL 0
++static int HttpLastError() { return WSAGetLastError(); }
++static bool HttpWouldBlock(int e) { return e == WSAEWOULDBLOCK || e == WSAEINPROGRESS; }
++#else
++#include <sys/socket.h>
++#include <sys/select.h>
++#include <netinet/in.h>
++#include <netdb.h>
++#include <unistd.h>
++#include <fcntl.h>
++#include <errno.h>
++#define H_CLOSE(fd) ::close((int)(fd))
++#define H_BAD ((intptr_t)-1)
++#define H_FD(fd) ((int)(fd))
++#define H_NOSIGNAL MSG_NOSIGNAL
++static int HttpLastError() { return errno; }
++static bool HttpWouldBlock(int e) { return e == EWOULDBLOCK || e == EAGAIN || e == EINPROGRESS; }
++#endif
++#include <chrono>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <ctype.h>
++#include "Utilities/HttpClient.h"
++
++static uint64_t HttpNowMs()
++{
++	return (uint64_t)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
++}
++
++static bool HttpInit()
++{
++#ifdef _WIN32
++	static bool done = false;
++	if(!done) {
++		WSADATA w;
++		if(WSAStartup(MAKEWORD(2, 2), &w) != 0) return false;
++		done = true;
++	}
++#endif
++	return true;
++}
++
++// fd readable (or writable): 1; the deadline passed: 0; stopped or an error: -1
++static int HttpWait(intptr_t fd, bool write, uint64_t deadline, const std::function<bool()>& stop)
++{
++	for(;;) {
++		uint64_t now = HttpNowMs();
++		if(now >= deadline) return 0;
++		if(stop && stop()) return -1;
++		uint64_t left = deadline - now;
++		if(left > 100) left = 100;
++		fd_set set;
++		FD_ZERO(&set);
++		FD_SET(H_FD(fd), &set);
++		timeval tv;
++		tv.tv_sec = 0;
++		tv.tv_usec = (long)(left * 1000);
++		int r = select((int)H_FD(fd) + 1, write ? nullptr : &set, write ? &set : nullptr, nullptr, &tv);
++		if(r > 0) return 1;
++		if(r < 0) return -1;
++	}
++}
++
++static bool HttpSameText(const std::string& a, const char* b)
++{
++	size_t n = strlen(b);
++	if(a.size() != n) return false;
++	for(size_t i = 0; i < n; i++) {
++		if(tolower((unsigned char)a[i]) != tolower((unsigned char)b[i])) return false;
++	}
++	return true;
++}
++
++int HttpClient::Request(const std::string& host, uint16_t port, const std::string& method, const std::string& path,
++	const std::string& body, const std::string& contentType, std::string* out, size_t maxBody,
++	const std::function<bool()>& stop, int timeoutMs)
++{
++	if(!HttpInit() || host.empty()) return -1;
++	uint64_t deadline = HttpNowMs() + (uint64_t)timeoutMs;
++
++	addrinfo hints {};
++	hints.ai_family = AF_INET;
++	hints.ai_socktype = SOCK_STREAM;
++	addrinfo* res = nullptr;
++	if(getaddrinfo(host.c_str(), std::to_string(port).c_str(), &hints, &res) != 0 || !res) return -1;
++	intptr_t fd = (intptr_t)socket(res->ai_family, res->ai_socktype, res->ai_protocol);
++	if(fd == H_BAD) {
++		freeaddrinfo(res);
++		return -1;
++	}
++#ifdef _WIN32
++	u_long nb = 1;
++	ioctlsocket(H_FD(fd), FIONBIO, &nb);
++#else
++	int fl = fcntl(H_FD(fd), F_GETFL, 0);
++	if(fl >= 0) fcntl(H_FD(fd), F_SETFL, fl | O_NONBLOCK);
++#endif
++	int c = connect(H_FD(fd), res->ai_addr, (socklen_t)res->ai_addrlen);
++	freeaddrinfo(res);
++	if(c != 0) {
++		uint64_t connectBy = HttpNowMs() + 5000;
++		if(!HttpWouldBlock(HttpLastError()) || HttpWait(fd, true, connectBy < deadline ? connectBy : deadline, stop) != 1) {
++			H_CLOSE(fd);
++			return -1;
++		}
++		int err = 0;
++		socklen_t len = sizeof(err);
++		getsockopt(H_FD(fd), SOL_SOCKET, SO_ERROR, (char*)&err, &len);
++		if(err) {
++			H_CLOSE(fd);
++			return -1;
++		}
++	}
++
++	std::string req = method + " " + path + " HTTP/1.1\r\nHost: " + host + ":" + std::to_string(port) +
++		"\r\nConnection: close\r\nUser-Agent: Mesen-netplay\r\n";
++	if(method == "POST") {
++		req += "Content-Type: " + (contentType.empty() ? std::string("application/octet-stream") : contentType) +
++			"\r\nContent-Length: " + std::to_string(body.size()) + "\r\n";
++	}
++	req += "\r\n" + body;
++	size_t sent = 0;
++	while(sent < req.size()) {
++		int n = send(H_FD(fd), req.data() + sent, (int)(req.size() - sent), H_NOSIGNAL);
++		if(n > 0) {
++			sent += (size_t)n;
++		} else if(n < 0 && HttpWouldBlock(HttpLastError()) && HttpWait(fd, true, deadline, stop) == 1) {
++			continue;
++		} else {
++			H_CLOSE(fd);
++			return -1;
++		}
++	}
++
++	// the reply: its head, then the body to its length, its last chunk or the close
++	std::string resp;
++	size_t headEnd = std::string::npos;
++	long long length = -1;
++	bool chunked = false;
++	int status = -1;
++	char buf[16384];
++	for(;;) {
++		int n = recv(H_FD(fd), buf, sizeof(buf), 0);
++		if(n > 0) {
++			resp.append(buf, (size_t)n);
++			if(resp.size() > maxBody + 16384) {
++				H_CLOSE(fd);
++				return -1;
++			}
++			if(headEnd == std::string::npos && (headEnd = resp.find("\r\n\r\n")) != std::string::npos) {
++				size_t sp = resp.find(' ');
++				if(resp.compare(0, 5, "HTTP/") != 0 || sp == std::string::npos || sp > headEnd || (status = atoi(resp.c_str() + sp + 1)) < 100) {
++					H_CLOSE(fd);
++					return -1;
++				}
++				size_t at = resp.find("\r\n") + 2;
++				while(at < headEnd) {
++					size_t end = resp.find("\r\n", at);
++					std::string line = resp.substr(at, end - at);
++					at = end + 2;
++					size_t colon = line.find(':');
++					if(colon == std::string::npos) continue;
++					std::string name = line.substr(0, colon), value = line.substr(colon + 1);
++					while(!value.empty() && (value[0] == ' ' || value[0] == '\t')) value.erase(0, 1);
++					if(HttpSameText(name, "Content-Length")) length = atoll(value.c_str());
++					if(HttpSameText(name, "Transfer-Encoding") && value.find("chunked") != std::string::npos) chunked = true;
++				}
++			}
++			if(headEnd != std::string::npos && !chunked && length >= 0 && resp.size() - (headEnd + 4) >= (size_t)length) break;
++			if(headEnd != std::string::npos && chunked && resp.size() >= headEnd + 9 && resp.compare(resp.size() - 5, 5, "0\r\n\r\n") == 0) break;
++			continue;
++		}
++		if(n == 0) break;   // the server closed: the end
++		if(HttpWouldBlock(HttpLastError()) && HttpWait(fd, false, deadline, stop) == 1) continue;
++		H_CLOSE(fd);
++		return -1;
++	}
++	H_CLOSE(fd);
++	if(headEnd == std::string::npos) return -1;
++
++	std::string b = resp.substr(headEnd + 4);
++	if(chunked) {
++		std::string d;
++		size_t p = 0;
++		for(;;) {
++			size_t e = b.find("\r\n", p);
++			if(e == std::string::npos) return -1;
++			unsigned long n = strtoul(b.substr(p, e - p).c_str(), nullptr, 16);
++			p = e + 2;
++			if(n == 0) break;
++			if(p + n > b.size() || d.size() + n > maxBody) return -1;
++			d.append(b, p, n);
++			p += n + 2;
++		}
++		b.swap(d);
++	} else if(length >= 0) {
++		if(b.size() < (size_t)length) return -1;
++		b.resize((size_t)length);
++	}
++	if(b.size() > maxBody) return -1;
++	if(out) out->swap(b);
++	return status;
++}
++
++bool HttpClient::SplitHostPort(const std::string& s, std::string* host, uint16_t* port, uint16_t defaultPort)
++{
++	std::string t = s;
++	while(!t.empty() && isspace((unsigned char)t.back())) t.pop_back();
++	while(!t.empty() && isspace((unsigned char)t[0])) t.erase(0, 1);
++	if(t.empty()) return false;
++	size_t colon = t.rfind(':');
++	*port = defaultPort;
++	if(colon != std::string::npos) {
++		int p = atoi(t.c_str() + colon + 1);
++		if(p > 0 && p < 65536) *port = (uint16_t)p;
++		t.resize(colon);
++	}
++	*host = t;
++	return !t.empty();
++}
++
++std::string HttpClient::UrlEncode(const std::string& s)
++{
++	static const char* hex = "0123456789ABCDEF";
++	std::string out;
++	for(unsigned char ch : s) {
++		if(isalnum(ch) || ch == '-' || ch == '.' || ch == '_' || ch == '~') {
++			out += (char)ch;
++		} else {
++			out += '%';
++			out += hex[ch >> 4];
++			out += hex[ch & 15];
++		}
++	}
++	return out;
++}
+diff --git a/Utilities/HttpClient.h b/Utilities/HttpClient.h
+new file mode 100644
+index 00000000..33e99f80
+--- /dev/null
++++ b/Utilities/HttpClient.h
+@@ -0,0 +1,24 @@
++// HttpClient.h — a small blocking HTTP/1.1 client (GET and POST over plain
++// HTTP, Connection: close), for MiSTer netplay's Satellaview broadcast
++// (Core/Netplay/Mister/MnpBsxNet). Sockets live here, not in Core: Core is
++// built without language extensions, so windows.h does not compile there.
++#pragma once
++#include <cstdint>
++#include <functional>
++#include <string>
++
++namespace HttpClient
++{
++	// The status code, or -1 when there was no answer (the host not found, a
++	// refused or timed out connection, a reply longer than maxBody or not
++	// HTTP). out: the reply's body. stop: asked every 100 ms; true gives up.
++	int Request(const std::string& host, uint16_t port, const std::string& method, const std::string& path,
++		const std::string& body, const std::string& contentType, std::string* out, size_t maxBody,
++		const std::function<bool()>& stop = nullptr, int timeoutMs = 15000);
++
++	// "host:port" (port 7845 when none) into its parts; false when empty
++	bool SplitHostPort(const std::string& s, std::string* host, uint16_t* port, uint16_t defaultPort = 7845);
++
++	// for a query string: letters, digits and -._~ as they are, the rest %XX
++	std::string UrlEncode(const std::string& s);
++}
+diff --git a/Utilities/Utilities.vcxproj b/Utilities/Utilities.vcxproj
+index c1d76ebd..9362d0f6 100644
+--- a/Utilities/Utilities.vcxproj
++++ b/Utilities/Utilities.vcxproj
+@@ -255,6 +255,7 @@
+     <ClInclude Include="pch.h" />
+     <ClInclude Include="Timer.h" />
+     <ClInclude Include="UdpSocket.h" />
++    <ClInclude Include="HttpClient.h" />
+     <ClInclude Include="UTF8Util.h" />
+     <ClInclude Include="Video\AviRecorder.h" />
+     <ClInclude Include="Video\AviWriter.h" />
+@@ -405,6 +406,7 @@
+     <ClCompile Include="SZReader.cpp" />
+     <ClCompile Include="Timer.cpp" />
+     <ClCompile Include="UdpSocket.cpp" />
++    <ClCompile Include="HttpClient.cpp" />
+     <ClCompile Include="UPnPPortMapper.cpp" />
+     <ClCompile Include="UTF8Util.cpp" />
+     <ClCompile Include="Video\AviRecorder.cpp" />
+-- 
+2.43.0
+

@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Thu, 10 Dec 2026 21:26:12 +0000
+Subject: [PATCH 39/40] MiSTer netplay: Satellaview, the BS-X log's switch read
+ without getenv on Windows (MSVC's warning 4996 is an error there)
+---
+ Core/Netplay/Mister/MnpBsxNet.cpp | 16 +++++++++++++++-
+ 1 file changed, 15 insertions(+), 1 deletion(-)
+
+diff --git a/Core/Netplay/Mister/MnpBsxNet.cpp b/Core/Netplay/Mister/MnpBsxNet.cpp
+index c2b42414..50b5136f 100644
+--- a/Core/Netplay/Mister/MnpBsxNet.cpp
++++ b/Core/Netplay/Mister/MnpBsxNet.cpp
+@@ -141,11 +141,25 @@ void MnpBsxNet::SetLog(std::function<void(const std::string&)> log)
+ 	_log = log;
+ }
+ 
++// MNP_BSX_LOG set (getenv without MSVC's deprecation warning: warnings are errors there)
++static bool LogToStderr()
++{
++#ifdef _MSC_VER
++	char* v = nullptr;
++	size_t n = 0;
++	bool on = !_dupenv_s(&v, &n, "MNP_BSX_LOG") && v;
++	free(v);
++	return on;
++#else
++	return getenv("MNP_BSX_LOG") != nullptr;
++#endif
++}
++
+ void MnpBsxNet::Log(const std::string& line)
+ {
+ 	if(_log) _log("[BS-X] " + line);
+ 	// MNP_BSX_LOG=1 (tests without a window): the same lines on stderr
+-	static const bool toStderr = getenv("MNP_BSX_LOG") != nullptr;
++	static const bool toStderr = LogToStderr();
+ 	if(toStderr) fprintf(stderr, "[BS-X] %s\n", line.c_str());
+ }
+ 
+-- 
+2.43.0
+

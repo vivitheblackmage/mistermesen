@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Mon, 02 Nov 2026 18:56:53 +0000
+Subject: [PATCH 10/13] README: the clearer netplay window
+---
+ README.md | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/README.md b/README.md
+index 12fe2a2f..07484fc9 100644
+--- a/README.md
++++ b/README.md
+@@ -78,13 +78,17 @@ a PC running this Mesen can play NES games online with a MiSTer FPGA, or with
+ another PC, using the same protocol and lobby server. It is an unofficial
+ modification, not part of or endorsed by Mesen, MesenCE or MiSTer-devel.
+ 
+-- **Net Play → MiSTer netplay...**: lobby server address, key, player name,
+-  input delay, the room list, Host, Join, and direct IP.
++- **Net Play → MiSTer netplay...**: a status bar, the room list, Join, Host a
++  game, the server and player settings, and a direct connection without a server.
+ - The netplay code is in `Core/Netplay/Mister/`, the window in
+   `UI/Windows/MisterNetplayWindow.axaml`, the sockets in `Utilities/UdpSocket.*`.
+ 
+ ### Updates
+ 
++- **Clearer netplay window:** a status bar, a room list that refreshes by
++  itself, and Join and Host that find and load the game by themselves (the
++  loaded game, the server's copy, recent games, a game folder, or a file you
++  pick, all checked by md5).
+ - **Player 2's controller always reaches the game.** Mesen has no controller on
+   port 2 by default, so when Mesen was player 2, its own input never reached the
+   game in Mesen while the other side applied it, and the two games drifted
+-- 
+2.43.0
+

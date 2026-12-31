@@ -1,0 +1,680 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Sat, 28 Nov 2026 01:17:47 +0000
+Subject: [PATCH 15/16] MiSTer netplay: SNES, compatible with the MiSTer SNES
+ netplay core (12-bit inputs at the start of VBlank; the core's region, audio
+ clock and WRAM/ARAM fill; two controllers; MSU-1, BS-X and RTC carts
+ refused); a solo test against the core's simulation
+---
+ Core/Core.vcxproj                     |   1 +
+ Core/Netplay/Mister/MisterNetplay.cpp | 261 ++++++++++++++++++++++----
+ Core/Netplay/Mister/MisterNetplay.h   |  54 ++++--
+ Core/Netplay/Mister/MisterPowerOn.h   |  31 +++
+ Core/SNES/SnesMemoryManager.cpp       |   2 +
+ Core/SNES/Spc.cpp                     |   2 +
+ 6 files changed, 303 insertions(+), 48 deletions(-)
+ create mode 100644 Core/Netplay/Mister/MisterPowerOn.h
+
+diff --git a/Core/Core.vcxproj b/Core/Core.vcxproj
+index 05089e73..5368ed63 100644
+--- a/Core/Core.vcxproj
++++ b/Core/Core.vcxproj
+@@ -634,6 +634,7 @@
+     <ClInclude Include="Netplay\ForceDisconnectMessage.h" />
+     <ClInclude Include="Netplay\GameClient.h" />
+     <ClInclude Include="Netplay\Mister\MisterNetplay.h" />
++    <ClInclude Include="Netplay\Mister\MisterPowerOn.h" />
+     <ClInclude Include="Netplay\Mister\MnpMd5.h" />
+     <ClInclude Include="Netplay\Mister\MnpProto.h" />
+     <ClInclude Include="Netplay\Mister\MnpSession.h" />
+diff --git a/Core/Netplay/Mister/MisterNetplay.cpp b/Core/Netplay/Mister/MisterNetplay.cpp
+index 59de0fa9..20775264 100644
+--- a/Core/Netplay/Mister/MisterNetplay.cpp
++++ b/Core/Netplay/Mister/MisterNetplay.cpp
+@@ -8,11 +8,16 @@
+ #include "Shared/NotificationManager.h"
+ #include "Shared/Interfaces/IConsole.h"
+ #include "NES/Input/NesController.h"
++#include "SNES/Input/SnesController.h"
++#include "SNES/SnesConsole.h"
++#include "SNES/BaseCartridge.h"
++#include "Netplay/Mister/MisterPowerOn.h"
+ #include "Utilities/FolderUtilities.h"
+ #include "Utilities/VirtualFile.h"
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <random>
++#include <tuple>
+ 
+ using namespace netplay;
+ 
+@@ -32,6 +37,16 @@ static string GetEnv(const char* name)
+ #endif
+ }
+ 
++// "frame joy1 joy2" (decimal, hex, hex): a line of the solo test's input file
++static bool ReadPadLine(FILE* f, unsigned* fr, unsigned* j1, unsigned* j2)
++{
++#ifdef _MSC_VER
++	return fscanf_s(f, "%u %x %x", fr, j1, j2) == 3;
++#else
++	return fscanf(f, "%u %x %x", fr, j1, j2) == 3;
++#endif
++}
++
+ static FILE* OpenWrite(const string& path)
+ {
+ #ifdef _MSC_VER
+@@ -99,6 +114,28 @@ MisterNetplay::MisterNetplay(Emulator* emu) : _emu(emu)
+ 	if(!pad.empty()) _testPadSeed = (uint32_t)strtoul(pad.c_str(), nullptr, 10) | 1;
+ 	if(!log.empty()) _testLog = OpenWrite(log);
+ 	_quiet = !GetEnv("MNP_QUIET").empty();
++	string dump = GetEnv("MNP_DUMPAT");
++	if(size_t c = dump.find(':'); c != string::npos) { _dumpAt = (uint32_t)strtoul(dump.c_str(), nullptr, 10); _dumpPath = dump.substr(c + 1); }
++	string solo = GetEnv("MNP_SOLO"), hash = GetEnv("MNP_HASHLOG");
++	if(!solo.empty()) {
++#ifdef _MSC_VER
++		FILE* f = nullptr;
++		if(fopen_s(&f, solo.c_str(), "r")) f = nullptr;
++#else
++		FILE* f = fopen(solo.c_str(), "r");
++#endif
++		unsigned fr, j1, j2;
++		while(f && ReadPadLine(f, &fr, &j1, &j2)) _solo.emplace_back(fr, (uint16_t)j1, (uint16_t)j2);
++		if(f) fclose(f);
++		if(_solo.empty()) _solo.emplace_back(0, 0, 0);
++		if(!hash.empty()) _hashLog = OpenWrite(hash);
++		string wl = GetEnv("MNP_WRAMLOG");
++#ifdef _MSC_VER
++		if(!wl.empty() && fopen_s(&_wramLog, wl.c_str(), "wb")) _wramLog = nullptr;
++#else
++		if(!wl.empty()) _wramLog = fopen(wl.c_str(), "wb");
++#endif
++	}
+ }
+ 
+ MisterNetplay::~MisterNetplay()
+@@ -107,6 +144,8 @@ MisterNetplay::~MisterNetplay()
+ 	_quit = true;
+ 	if(_thread.joinable()) _thread.join();
+ 	if(_testLog) fclose(_testLog);
++	if(_hashLog) fclose(_hashLog);
++	if(_wramLog) fclose(_wramLog);
+ }
+ 
+ void MisterNetplay::Message(const string& text)
+@@ -132,6 +171,15 @@ string MisterNetplay::GetRomMd5()
+ 	return Md5::Hex(li.rom_md5);
+ }
+ 
++string MisterNetplay::GetCore()
++{
++	switch(_emu->GetConsoleType()) {
++		case ConsoleType::Nes: return "NES";
++		case ConsoleType::Snes: return "SNES";
++		default: return "";
++	}
++}
++
+ string MisterNetplay::GetStatus()
+ {
+ 	std::lock_guard<std::mutex> g(_msgLock);
+@@ -141,6 +189,7 @@ string MisterNetplay::GetStatus()
+ void MisterNetplay::ProcessNotification(ConsoleNotificationType type, void* parameter)
+ {
+ 	if(type != ConsoleNotificationType::GameLoaded) return;
++	if(!_solo.empty() && !_running) { _emu->RegisterInputProvider(this); return; }   // (the solo test)
+ 	if(_testLog) { fprintf(_testLog, "# notify GameLoaded running=%d console=%p\n", (int)_running.load(), (void*)_emu->GetConsole().get()); fflush(_testLog); }
+ 	if(_running) {
+ 		// a new console after our power cycle (or any reload): the input
+@@ -156,7 +205,8 @@ void MisterNetplay::ProcessNotification(ConsoleNotificationType type, void* para
+ 
+ bool MisterNetplay::LocalInfo(netplay::LocalInfo* li, string* game)
+ {
+-	if(_emu->GetConsoleType() != ConsoleType::Nes) return false;
++	ConsoleType type = _emu->GetConsoleType();
++	if(type != ConsoleType::Nes && type != ConsoleType::Snes) return false;
+ 	RomInfo& rom = _emu->GetRomInfo();
+ 	vector<uint8_t> data;
+ 	VirtualFile file = rom.RomFile;
+@@ -171,6 +221,36 @@ bool MisterNetplay::LocalInfo(netplay::LocalInfo* li, string* game)
+ 	size_t dot = name.rfind('.');
+ 	string ext = dot == string::npos ? "" : name.substr(dot + 1);
+ 	*game = dot == string::npos ? name : name.substr(0, dot);
++	memcpy(li->core_build, "Mesen", 5);
++	memcpy(li->rom2_md5, li->rom_md5, 16);
++
++	if(type == ConsoleType::Snes) {
++		// SPEC 10: the whole file's md5 as the MiSTer's; refused what cannot be
++		// the same on both sides: a .bs, MSU-1 (a .msu beside it), BS-X, a
++		// real-time clock (S-RTC, SPC7110 with its RTC)
++		li->system = SYS_SNES;
++		bool refused = ext == "bs" || ext == "BS";
++		string path = file.GetFilePath();
++		size_t pd = path.rfind('.');
++		if(pd != string::npos) {
++			VirtualFile msu(path.substr(0, pd) + ".msu");
++			if(msu.IsValid()) refused = true;
++		}
++		if(SnesConsole* c = dynamic_cast<SnesConsole*>(_emu->GetConsole().get())) {
++			BaseCartridge* cart = c->GetCartridge();
++			uint8_t t = cart->GetHeader().RomType;   // $FFD6: $55 S-RTC, $F9 SPC7110 with its RTC
++			if(cart->GetBsx() || cart->GetBsxMemoryPack() || t == 0x55 || t == 0xF9) refused = true;
++		}
++		li->rom_region = refused ? 1 : 0;
++		// battery save: Mesen keeps it as Saves/<rom name>.srm, the same raw RAM as the MiSTer's .sav
++		string sav = FolderUtilities::CombinePath(FolderUtilities::GetSaveFolder(), *game + ".srm");
++		if(!Md5::OfFile(sav, li->sav_md5)) memset(li->sav_md5, 0, 16);
++		// Until the peer's values are taken over: the SNES core's defaults (region
++		// Auto, audio clock Real, Initial WRAM and ARAM 9966)
++		li->snes = netplay::SnesSettings {};
++		return true;
++	}
++
+ 	li->rom_region = rom_region_from_header(data.data(), 16, ext.c_str());
+ 
+ 	// battery save: Mesen keeps it as Saves/<rom name>.sav, the same raw RAM as the MiSTer's .sav
+@@ -178,7 +258,6 @@ bool MisterNetplay::LocalInfo(netplay::LocalInfo* li, string* game)
+ 	if(!Md5::OfFile(sav, li->sav_md5)) memset(li->sav_md5, 0, 16);
+ 
+ 	// Until the peer's values are taken over: what a MiSTer with NTSC and RAM Clear $00 sends
+-	memcpy(li->core_build, "Mesen", 5);
+ 	li->settings.sys_type = 1;
+ 	li->settings.ram_clear = 1;
+ 	li->settings.cheats_off = 1;
+@@ -197,16 +276,17 @@ bool MisterNetplay::Start(const MisterNetplayConfig& cfg)
+ 	netplay::LocalInfo li;
+ 	string game;
+ 	if(!LocalInfo(&li, &game)) {
+-		Message("Netplay: load an NES game first");
++		Message("Netplay: load an NES or SNES game first");
+ 		return false;
+ 	}
++	_sys = li.system;
+ 	_cfg = cfg;
+ 	if(_cfg.delay < 2 || _cfg.delay > 15) _cfg.delay = 4;
+ 	{
+ 		std::lock_guard<std::mutex> g(_link);
+ 		memset(_mem, 0xFF, sizeof(_mem));
+ 		_mb.wr(MB_CTRL, 0);
+-		_mb.wr(MB_MAGIC, MAGIC_VALUE);
++		_mb.wr(MB_MAGIC, mailbox_magic(_sys));
+ 		_state = FS_IDLE;
+ 		_frame = 0;
+ 		_reloaded = false;
+@@ -238,20 +318,20 @@ void MisterNetplay::Status()
+ 	_mb.wr(MB_STATUS, (uint64_t)_frame << 32 | (uint64_t)_state << 24 | (uint64_t)_error << 16 | _stalls);
+ }
+ 
+-bool MisterNetplay::Fetch(uint32_t f, uint8_t* p1, uint8_t* p2)
++bool MisterNetplay::Fetch(uint32_t f, uint16_t* p1, uint16_t* p2)
+ {
+ 	uint64_t w = _mb.rd(ring_off(MB_INPUT, f));
+ 	uint32_t hi = (uint32_t)(w >> 32), lo = (uint32_t)w;
+-	uint32_t tag = (f & 0xFFFF) << 16 | (uint32_t)_sess << 8;
+-	if((hi & 0xFFFFFF00) != tag || (lo & 0xFFFFFF00) != tag) return false;
+-	*p1 = (uint8_t)lo;
+-	*p2 = (uint8_t)hi;
++	uint32_t tag = entry_tag(_sys, f, _sess), mask = joy_mask(_sys);
++	if((hi & ~mask) != tag || (lo & ~mask) != tag) return false;
++	*p1 = (uint16_t)(lo & mask);
++	*p2 = (uint16_t)(hi & mask);
+ 	return true;
+ }
+ 
+-void MisterNetplay::PostLocal(uint32_t f, uint8_t joy)
++void MisterNetplay::PostLocal(uint32_t f, uint16_t joy)
+ {
+-	uint32_t half = (f & 0xFFFF) << 16 | (uint32_t)_sess << 8 | joy;
++	uint32_t half = entry_tag(_sys, f, _sess) | (joy & joy_mask(_sys));
+ 	_mb.wr(ring_off(MB_LOCAL, f), (uint64_t)half << 32 | half);
+ }
+ 
+@@ -277,7 +357,7 @@ void MisterNetplay::LinkStep()
+ 			break;
+ 		case FS_PRIME: {
+ 			if(!en) { _state = FS_IDLE; _reloaded = false; Status(); break; }
+-			uint8_t a1, a2, b1, b2;
++			uint16_t a1, a2, b1, b2;
+ 			if(Fetch(0, &a1, &a2) && Fetch(1, &b1, &b2)) {
+ 				_state = FS_RUN;
+ 				_frame = 0;
+@@ -296,36 +376,97 @@ void MisterNetplay::LinkStep()
+ 	}
+ }
+ 
+-// Mesen's controller bits (Up, Down, Left, Right, Start, Select, B, A) <->
++// Mesen's NES controller bits (Up, Down, Left, Right, Start, Select, B, A) <->
+ // the MiSTer's joy byte {Right, Left, Down, Up, Start, Select, B, A} (bit 7..0)
+ static const uint8_t _misterBit[8] = { 4, 5, 6, 7, 3, 2, 1, 0 };
++// Mesen's SNES controller bits (A, B, X, Y, L, R, Select, Start, Up, Down,
++// Left, Right) <-> the MiSTer SNES core's joy0[11:0] {Start, Select, R, L, Y,
++// X, B, A, Up, Down, Left, Right} (bit 11..0, SPEC 10.2)
++static const uint8_t _misterSnesBit[12] = { 4, 5, 6, 7, 8, 9, 10, 11, 3, 2, 1, 0 };
+ 
+-uint8_t MisterNetplay::ReadPad(BaseControlDevice* device)
++bool MisterNetplay::IsPad(BaseControlDevice* device)
+ {
++	return device->GetControllerType() == (_sys == SYS_SNES ? ControllerType::SnesController : ControllerType::NesController);
++}
++
++uint16_t MisterNetplay::ReadPad(BaseControlDevice* device)
++{
++	bool snes = _sys == SYS_SNES;
+ 	if(_testPadSeed) {
+ 		// test: a different, reproducible pattern on each side, changing every few frames
+ 		uint32_t x = (_frame / 7 + 1) * 2654435761u ^ _testPadSeed * 40503u;
+ 		x ^= x >> 13; x *= 0x5bd1e995; x ^= x >> 15;
+-		return (uint8_t)(x & ~0x0Cu);   // no Start/Select, so the test game keeps running
++		return snes ? (uint16_t)(x & 0x3FF) : (uint8_t)(x & ~0x0Cu);   // no Start/Select, so the test game keeps running
+ 	}
+-	uint8_t j = 0;
+-	for(int i = 0; i < 8; i++) {
+-		if(device->IsPressed((uint8_t)i)) j |= (uint8_t)(1 << _misterBit[i]);
++	uint16_t j = 0;
++	int n = snes ? 12 : 8;
++	for(int i = 0; i < n; i++) {
++		if(device->IsPressed((uint8_t)i)) j |= (uint16_t)(1 << (snes ? _misterSnesBit[i] : _misterBit[i]));
+ 	}
+ 	return j;
+ }
+ 
+-void MisterNetplay::WritePad(BaseControlDevice* device, uint8_t joy)
++void MisterNetplay::WritePad(BaseControlDevice* device, uint16_t joy)
+ {
++	bool snes = _sys == SYS_SNES;
+ 	device->ClearState();
+-	for(int i = 0; i < 8; i++) {
+-		device->SetBitValue((uint8_t)i, (joy >> _misterBit[i]) & 1);
++	int n = snes ? 12 : 8;
++	for(int i = 0; i < n; i++) {
++		device->SetBitValue((uint8_t)i, (joy >> (snes ? _misterSnesBit[i] : _misterBit[i])) & 1);
+ 	}
+ }
+ 
++// FNV-1a 64 as SNES_MiSTer/sim/snes_sim.cpp's fnv()
++static uint64_t Fnv64(uint64_t h, const uint8_t* p, size_t n)
++{
++	for(size_t i = 0; i < n; i++) { h ^= p[i]; h *= 0x100000001b3ULL; }
++	return h;
++}
++
++// The test log's RAM hash: the NES's internal RAM, the SNES's WRAM
++uint32_t MisterNetplay::HashRam()
++{
++	ConsoleMemoryInfo ram = _emu->GetMemory(_sys == SYS_SNES ? MemoryType::SnesWorkRam : MemoryType::NesInternalRam);
++	uint32_t h = 2166136261u;
++	for(uint32_t i = 0; i < ram.Size; i++) h = (h ^ ((uint8_t*)ram.Memory)[i]) * 16777619u;
++	return h;
++}
++
++// The solo test (MNP_SOLO): an SNES game's ticks with inputs from the file,
++// no peer. At tick k (the PPU's frame count k: the start of VBlank that ends
++// frame k-1) the state of frame k-1 is logged as snes_sim prints it, then
++// the inputs for frame k are applied.
++bool MisterNetplay::SoloInput(BaseControlDevice* device)
++{
++	_sys = SYS_SNES;
++	if(device->GetControllerType() != ControllerType::SnesController || device->GetPort() > 1) return false;
++	if(device->GetPort() == 1) { WritePad(device, _cur2); return true; }
++	uint32_t k = _emu->GetFrameCount();
++	if(_hashLog && k > 0) {
++		ConsoleMemoryInfo w = _emu->GetMemory(MemoryType::SnesWorkRam), a = _emu->GetMemory(MemoryType::SpcRam);
++		fprintf(_hashLog, "frame %u wram %016llx aram %016llx\n", k - 1,
++			(unsigned long long)Fnv64(0xcbf29ce484222325ULL, (uint8_t*)w.Memory, w.Size),
++			(unsigned long long)Fnv64(0xcbf29ce484222325ULL, (uint8_t*)a.Memory, a.Size));
++		fflush(_hashLog);
++	}
++	if(_wramLog && k > 0) {
++		ConsoleMemoryInfo w = _emu->GetMemory(MemoryType::SnesWorkRam);
++		fwrite(w.Memory, 1, w.Size, _wramLog);
++		fflush(_wramLog);
++	}
++	while(_soloAt < _solo.size() && std::get<0>(_solo[_soloAt]) <= k) {
++		_cur1 = std::get<1>(_solo[_soloAt]);
++		_cur2 = std::get<2>(_solo[_soloAt]);
++		_soloAt++;
++	}
++	WritePad(device, _cur1);
++	return true;
++}
++
+ bool MisterNetplay::SetInput(BaseControlDevice* device)
+ {
+-	if(!_running || device->GetControllerType() != ControllerType::NesController) return false;
++	if(!_solo.empty() && !_running) return SoloInput(device);
++	if(!_running || !IsPad(device)) return false;
+ 	uint8_t port = device->GetPort();
+ 	if(port > 1) return false;
+ 	if(port == 0) _polledConsole = _emu->GetConsole().get();
+@@ -352,16 +493,16 @@ bool MisterNetplay::SetInput(BaseControlDevice* device)
+ 	bool counted = false;
+ 	uint64_t waitStart = now_ms();
+ 	for(;;) {
+-		uint8_t p1, p2;
++		uint16_t p1, p2;
+ 		if(!_running || _quit) return false;
+ 		if(_state == FS_RUN && Fetch(_frame + 1, &p1, &p2)) {
+-			uint8_t local = ReadPad(device);
++			uint16_t local = ReadPad(device);
+ 			_frame++;
+ 			_cur1 = p1; _cur2 = p2;
+ 			PostLocal(_frame, local);
+ 			// margin: how many later frames of input are already here
+ 			{
+-				uint8_t q1, q2;
++				uint16_t q1, q2;
+ 				int ahead = 0;
+ 				while(ahead < 16 && Fetch(_frame + 1 + ahead, &q1, &q2)) ahead++;
+ 				_marginAvg = _marginAvg < 0 ? (float)ahead : _marginAvg * 0.9f + ahead * 0.1f;
+@@ -370,10 +511,18 @@ bool MisterNetplay::SetInput(BaseControlDevice* device)
+ 			}
+ 			_reloaded = false;
+ 			Status();
++			if(_dumpAt && _frame == _dumpAt) {
++				ConsoleMemoryInfo ram = _emu->GetMemory(_sys == SYS_SNES ? MemoryType::SnesWorkRam : MemoryType::NesInternalRam);
++#ifdef _MSC_VER
++				FILE* f = nullptr;
++				if(fopen_s(&f, _dumpPath.c_str(), "wb")) f = nullptr;
++#else
++				FILE* f = fopen(_dumpPath.c_str(), "wb");
++#endif
++				if(f) { fwrite(ram.Memory, 1, ram.Size, f); fclose(f); }
++			}
+ 			if(_testLog) {
+-				ConsoleMemoryInfo ram = _emu->GetMemory(MemoryType::NesInternalRam);
+-				uint32_t h = 2166136261u;
+-				for(uint32_t i = 0; i < ram.Size; i++) h = (h ^ ((uint8_t*)ram.Memory)[i]) * 16777619u;
++				uint32_t h = HashRam();
+ 				uint64_t t = now_ms();
+ 				fprintf(_testLog, "%u %02x %02x %08x %llu %llu %llu %llu %d\n", _frame, p1, p2, h, (unsigned long long)t, (unsigned long long)(t - waitStart), (unsigned long long)(tLocked - tEnter), (unsigned long long)(tEnter - _lastExit), (int)_p2Polled);
+ 				_p2Polled = false;
+@@ -392,16 +541,42 @@ bool MisterNetplay::SetInput(BaseControlDevice* device)
+ 
+ // --------------------------------------------------------------- power-on settings
+ 
+-void MisterNetplay::ApplySettings(const netplay::Settings& s)
++void MisterNetplay::ApplySettings(const netplay::LocalInfo& li)
+ {
+ 	EmuSettings* es = _emu->GetSettings();
+-	NesConfig cfg = es->GetNesConfig();
+ 	EmulationConfig emu = es->GetEmulationConfig();
+ 	if(!_overridden) {
+-		_savedNes = cfg;
++		_savedNes = es->GetNesConfig();
++		_savedSnes = es->GetSnesConfig();
+ 		_savedRunAhead = emu.RunAheadFrames;
+ 		_overridden = true;
+ 	}
++	emu.RunAheadFrames = 0;
++	if(li.system == SYS_SNES) {
++		// the SNES core's (SPEC 10.4): its region, its audio clock (Real: the
++		// SMP at 32070 Hz x 128, Typical 32000 Hz: Mesen's 32000 + the
++		// adjustment), its WRAM and ARAM fill (MisterPowerOn); no random
++		// power-on state, other RAM zero, no extra scanlines, the SuperFX at
++		// its own speed, two standard controllers
++		const netplay::SnesSettings& s = li.snes;
++		SnesConfig cfg = es->GetSnesConfig();
++		cfg.Region = s.region == 2 ? ConsoleRegion::Pal : s.region == 1 ? ConsoleRegion::Ntsc : ConsoleRegion::Auto;
++		cfg.EnableRandomPowerOnState = false;
++		cfg.RamPowerOnState = RamState::AllZeros;
++		cfg.SpcClockSpeedAdjustment = s.aclk ? 0 : 70;
++		cfg.PpuExtraScanlinesBeforeNmi = 0;
++		cfg.PpuExtraScanlinesAfterNmi = 0;
++		cfg.GsuClockSpeed = 100;
++		cfg.InterpolationType = DspInterpolationType::Gauss;   // (the S-DSP's own: its ENVX/OUTX the sound program reads)
++		ForceControllers(cfg);
++		es->SetSnesConfig(cfg);
++		MisterPowerOn::Wram = s.wram & 3;
++		MisterPowerOn::Aram = s.aram & 3;
++		es->SetEmulationConfig(emu);
++		return;
++	}
++	const netplay::Settings& s = li.settings;
++	NesConfig cfg = es->GetNesConfig();
+ 	cfg.RamPowerOnState = s.ram_clear == 2 ? RamState::AllOnes : RamState::AllZeros;
+ 	cfg.Region = s.sys_type == 2 ? ConsoleRegion::Pal : ConsoleRegion::Ntsc;
+ 	cfg.RandomizeMapperPowerOnState = false;
+@@ -414,10 +589,17 @@ void MisterNetplay::ApplySettings(const netplay::Settings& s)
+ 	cfg.InputScanline = 241;
+ 	ForceControllers(cfg);
+ 	es->SetNesConfig(cfg);
+-	emu.RunAheadFrames = 0;
+ 	es->SetEmulationConfig(emu);
+ }
+ 
++// SNES: two standard controllers, no multitap, mouse or Super Scope (the
++// core forces them off in a session)
++void MisterNetplay::ForceControllers(SnesConfig& cfg)
++{
++	cfg.Port1.Type = ControllerType::SnesController;
++	cfg.Port2.Type = ControllerType::SnesController;
++}
++
+ // Two standard controllers, nothing else: Mesen's default has no controller on
+ // port 2 (player 2's input would never reach the game), and the game database
+ // may pick a Zapper or another device by itself.
+@@ -436,6 +618,14 @@ void MisterNetplay::KeepControllers()
+ {
+ 	if(!_overridden) return;
+ 	EmuSettings* es = _emu->GetSettings();
++	if(_sys == SYS_SNES) {
++		SnesConfig& sc = es->GetSnesConfig();
++		if(sc.Port1.Type == ControllerType::SnesController && sc.Port2.Type == ControllerType::SnesController) return;
++		SnesConfig cfg = sc;
++		ForceControllers(cfg);
++		es->SetSnesConfig(cfg);
++		return;
++	}
+ 	NesConfig& cur = es->GetNesConfig();
+ 	if(cur.Port1.Type == ControllerType::NesController && cur.Port2.Type == ControllerType::NesController
+ 	   && cur.ExpPort.Type == ControllerType::None && cur.MapperInput.Type == ControllerType::None && !cur.AutoConfigureInput) {
+@@ -452,6 +642,10 @@ void MisterNetplay::RestoreSettings()
+ 	EmuSettings* es = _emu->GetSettings();
+ 	NesConfig cfg = _savedNes;
+ 	es->SetNesConfig(cfg);
++	SnesConfig scfg = _savedSnes;
++	es->SetSnesConfig(scfg);
++	MisterPowerOn::Wram = -1;
++	MisterPowerOn::Aram = -1;
+ 	EmulationConfig emu = es->GetEmulationConfig();
+ 	emu.RunAheadFrames = _savedRunAhead;
+ 	es->SetEmulationConfig(emu);
+@@ -484,6 +678,7 @@ void MisterNetplay::Run()
+ 		r.room = _cfg.host ? RandomRoom() : (_cfg.room.empty() ? "*" : _cfg.room);
+ 		memcpy(r.md5, li.rom_md5, 16);
+ 		r.game = game;
++		r.core = _sys == SYS_SNES ? "SNES" : "NES";
+ 		opened = udp.OpenServer(uc, r);
+ 		if(!opened) Message("Netplay: cannot reach server (check the server address)");
+ 	} else {
+@@ -518,7 +713,7 @@ void MisterNetplay::Run()
+ 			}
+ 			if(_quit) break;
+ 			// the MiSTer reloads the ROM; here: the same power-on settings, then a power cycle
+-			ApplySettings(s.local().settings);
++			ApplySettings(s.local());
+ 			{
+ 				std::lock_guard<std::mutex> g(_link);
+ 				_oldConsole = _emu->GetConsole().get();
+diff --git a/Core/Netplay/Mister/MisterNetplay.h b/Core/Netplay/Mister/MisterNetplay.h
+index 9dbdddf4..b1b2c908 100644
+--- a/Core/Netplay/Mister/MisterNetplay.h
++++ b/Core/Netplay/Mister/MisterNetplay.h
+@@ -1,13 +1,17 @@
+-// MisterNetplay.h — NES netplay compatible with the MiSTer NES netplay core.
++// MisterNetplay.h — NES and SNES netplay compatible with the MiSTer's NES and
++// SNES netplay cores.
+ //
+ // Mesen plays the part of the MiSTer's FPGA (rtl/netplay.sv) towards the same
+ // session engine and UDP protocol the MiSTer uses (copied, unchanged in
+-// behaviour, in MnpProto/MnpSession): at the start of every VBlank (scanline
+-// 241, Mesen's input scanline) it posts the local controller as LOCAL[k] and
+-// applies INPUT[k] = {player 1, player 2} to the two controller ports, waiting
+-// when it has not arrived yet. A session starts with a power cycle with the
+-// same power-on settings as the MiSTer peer (RAM $00/$FF, NTSC/PAL, no random
+-// power-on state). Mesen sends no CRCs, so there is no per-frame checksum.
++// behaviour, in MnpProto/MnpSession): at the start of every VBlank (NES:
++// scanline 241, Mesen's input scanline; SNES: the PPU's NMI line, where
++// Mesen's SNES ends a frame and polls input) it posts the local controller as
++// LOCAL[k] and applies INPUT[k] = {player 1, player 2} to the two controller
++// ports, waiting when it has not arrived yet. A session starts with a power
++// cycle with the same power-on settings as the MiSTer peer (NES: RAM $00/$FF,
++// NTSC/PAL; SNES: region, the audio clock, the WRAM and ARAM fill patterns;
++// no random power-on state). Mesen sends no CRCs, so there is no per-frame
++// checksum.
+ #pragma once
+ #include "pch.h"
+ #include <atomic>
+@@ -43,11 +47,12 @@ public:
+ 	static shared_ptr<MisterNetplay> Get();
+ 	static void Shutdown();                       // before the emulator is released
+ 
+-	bool Start(const MisterNetplayConfig& cfg);   // needs an NES game loaded
++	bool Start(const MisterNetplayConfig& cfg);   // needs an NES or SNES game loaded
+ 	void Stop();
+ 	bool IsActive() { return _running; }
+ 	string GetStatus();
+-	string GetRomMd5();                           // md5 (hex) of the loaded NES game, "" when none
++	string GetRomMd5();                           // md5 (hex) of the loaded NES or SNES game, "" when none
++	string GetCore();                             // "NES" or "SNES" for the loaded game, "" when neither
+ 
+ 	// Link quality for the UI: round trips in ms (-1 unknown), stalls, and how
+ 	// many frames of the other player's input are there before they are needed
+@@ -64,17 +69,21 @@ private:
+ 	void Run();
+ 	void LinkStep();
+ 	void Status();
+-	bool Fetch(uint32_t f, uint8_t* p1, uint8_t* p2);
+-	void PostLocal(uint32_t f, uint8_t joy);
++	bool Fetch(uint32_t f, uint16_t* p1, uint16_t* p2);
++	void PostLocal(uint32_t f, uint16_t joy);
+ 	void PowerCycle();
+-	void ApplySettings(const netplay::Settings& s);
++	void ApplySettings(const netplay::LocalInfo& li);
+ 	void RestoreSettings();
+ 	void ForceControllers(NesConfig& cfg);
++	void ForceControllers(SnesConfig& cfg);
+ 	void KeepControllers();
+ 	void Message(const string& text);
+ 	bool LocalInfo(netplay::LocalInfo* li, string* game);
+-	uint8_t ReadPad(BaseControlDevice* device);
+-	void WritePad(BaseControlDevice* device, uint8_t joy);
++	uint16_t ReadPad(BaseControlDevice* device);
++	void WritePad(BaseControlDevice* device, uint16_t joy);
++	bool IsPad(BaseControlDevice* device);
++	uint32_t HashRam();
++	bool SoloInput(BaseControlDevice* device);
+ 
+ 	Emulator* _emu;
+ 	MisterNetplayConfig _cfg;
+@@ -87,17 +96,32 @@ private:
+ 	netplay::Mailbox _mb { _mem };
+ 	std::mutex _link;
+ 	uint8_t _state = netplay::FS_IDLE, _sess = 0, _error = 0;
++	netplay::System _sys = netplay::SYS_NES;   // the session's system (the loaded game's at Start)
+ 	uint32_t _frame = 0;
+ 	uint16_t _stalls = 0;
+-	uint8_t _cur1 = 0, _cur2 = 0;
++	uint16_t _cur1 = 0, _cur2 = 0;
+ 	IConsole* _oldConsole = nullptr;   // the console before our power cycle
+ 	bool _reloaded = false;            // our power cycle is done: hold the new console at its first tick until RUN
+ 	std::atomic<IConsole*> _polledConsole { nullptr };   // the console whose input the emulation thread last polled
+ 
+ 	bool _overridden = false;
+ 	NesConfig _savedNes {};
++	SnesConfig _savedSnes {};
+ 	uint32_t _savedRunAhead = 0;
+ 
++	// test without a peer (MNP_SOLO=<pad file>, MNP_HASHLOG=<file>): the SNES
++	// ticks as in a session, inputs from the file ("frame joy1 joy2", hex,
++	// from that frame on, as SNES_MiSTer/sim's --pad), each frame's WRAM and
++	// ARAM hashed as snes_sim prints them (the determinism check against the
++	// MiSTer core's simulation)
++	vector<std::tuple<uint32_t, uint16_t, uint16_t>> _solo;
++	size_t _soloAt = 0;
++	uint32_t _soloFrame = 0;
++	FILE* _hashLog = nullptr;
++	FILE* _wramLog = nullptr;  // MNP_WRAMLOG=<file>: the solo test's whole WRAM at every tick (128 KB each)
++	uint32_t _dumpAt = 0;      // MNP_DUMPAT=<frame>:<file>: the RAM (SNES WRAM, NES internal RAM) at that tick of a session
++	string _dumpPath;
++
+ 	std::mutex _msgLock;
+ 	string _status;
+ 
+diff --git a/Core/Netplay/Mister/MisterPowerOn.h b/Core/Netplay/Mister/MisterPowerOn.h
+new file mode 100644
+index 00000000..d0fcba32
+--- /dev/null
++++ b/Core/Netplay/Mister/MisterPowerOn.h
+@@ -0,0 +1,31 @@
++// MisterPowerOn.h — the MiSTer SNES core's RAM fill at a game load (SNES.sv:
++// Initial WRAM and Initial ARAM), which Mesen's SNES applies during a
++// netplay session so both machines start alike. -1: Mesen's own power-on
++// state.
++#pragma once
++#include <atomic>
++#include <stdint.h>
++
++struct MisterPowerOn
++{
++	// 0 9966 (SNES2), 1 00FF (SNES1), 2 55 (SD2SNES), 3 FF
++	static inline std::atomic<int> Wram { -1 };
++	static inline std::atomic<int> Aram { -1 };
++
++	// The fill byte at address a, as SNES.sv's wram_fill_data/aram_fill_data
++	static uint8_t Byte(int pattern, uint32_t a)
++	{
++		switch(pattern) {
++			case 0: return ((a >> 8 ^ a >> 2) & 1) ? 0x66 : 0x99;
++			case 1: return ((a >> 9 ^ a) & 1) ? 0xFF : 0x00;
++			case 2: return 0x55;
++			default: return 0xFF;
++		}
++	}
++
++	static void Fill(uint8_t* ram, uint32_t size, int pattern)
++	{
++		if(pattern < 0) return;
++		for(uint32_t a = 0; a < size; a++) ram[a] = Byte(pattern, a);
++	}
++};
+diff --git a/Core/SNES/SnesMemoryManager.cpp b/Core/SNES/SnesMemoryManager.cpp
+index 3f69cddb..4dbb54ec 100644
+--- a/Core/SNES/SnesMemoryManager.cpp
++++ b/Core/SNES/SnesMemoryManager.cpp
+@@ -1,4 +1,5 @@
+ #include "pch.h"
++#include "Netplay/Mister/MisterPowerOn.h"
+ #include "SNES/SnesMemoryManager.h"
+ #include "SNES/SnesConsole.h"
+ #include "SNES/BaseCartridge.h"
+@@ -36,6 +37,7 @@ void SnesMemoryManager::Initialize(SnesConsole* console)
+ 	_workRam = new uint8_t[SnesMemoryManager::WorkRamSize];
+ 	_emu->RegisterMemory(MemoryType::SnesWorkRam, _workRam, SnesMemoryManager::WorkRamSize);
+ 	_console->InitializeRam(_workRam, SnesMemoryManager::WorkRamSize);
++	MisterPowerOn::Fill(_workRam, SnesMemoryManager::WorkRamSize, MisterPowerOn::Wram);
+ 
+ 	_registerHandlerA.reset(new RegisterHandlerA(
+ 		console->GetDmaController(),
+diff --git a/Core/SNES/Spc.cpp b/Core/SNES/Spc.cpp
+index 2c4eda0a..bbbafeb6 100644
+--- a/Core/SNES/Spc.cpp
++++ b/Core/SNES/Spc.cpp
+@@ -1,4 +1,5 @@
+ #include "pch.h"
++#include "Netplay/Mister/MisterPowerOn.h"
+ #include "SNES/Spc.h"
+ #include "SNES/SnesConsole.h"
+ #include "SNES/SnesMemoryManager.h"
+@@ -27,6 +28,7 @@ Spc::Spc(SnesConsole* console)
+ 	_ram = new uint8_t[Spc::SpcRamSize];
+ 	_emu->RegisterMemory(MemoryType::SpcRam, _ram, Spc::SpcRamSize);
+ 	_console->InitializeRam(_ram, Spc::SpcRamSize);
++	MisterPowerOn::Fill(_ram, Spc::SpcRamSize, MisterPowerOn::Aram);
+ 
+ 	_emu->RegisterMemory(MemoryType::SpcRom, _spcBios, Spc::SpcRomSize);
+ 
+-- 
+2.43.0
+

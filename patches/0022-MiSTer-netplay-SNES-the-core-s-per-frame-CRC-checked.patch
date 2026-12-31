@@ -1,0 +1,1771 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Sat, 05 Dec 2026 12:53:52 +0000
+Subject: [PATCH 22/40] MiSTer netplay: SNES, the core's per-frame CRC checked
+ against the MiSTer's, and a recording after a desync
+
+Mesen computes the CRC the MiSTer SNES core's netplay module posts for every
+frame (rtl/netplay.sv: the frame's input, then every edge of the PPU's dot
+clock from tick to tick, the blanking included, as {B, G, R} after the
+core's brightness), from its own PPU as the frame is emulated
+(MisterSnesCrc). The PPU hands over each visible line's colours (also the
+colour the core latches under force blank), every INIDISP write and each
+line's end; the frame boundary is one dot into the first VBlank line, where
+the core's tick lands. Every frame is rendered while it runs.
+
+The picture is the same edge for edge, but the CPUs are not alike cycle for
+cycle, so where the CPU switches force blank in the blanking, or writes a
+PPU register near the drawing, can be a few dots apart. A frame is exact
+(the CRC must be the core's), moved (force blank changes over a held
+colour: the CRC with each change moved by up to 32 dots, from the CRC's
+linearity), timing (it depends on where the CPU's writes land: compared,
+but only 30 differing in a row are a desync) or not compared (hi-res,
+interlace, overscan, a latched colour that is not known).
+
+The session engine's Mesen additions (set_crc_policy): exact frames are
+sent and compared as on a MiSTer; moved and timing frames wait for the
+peer's CRC, compare it and send the peer's value back, or their own on a
+difference. A difference ends the session with "DESYNC at frame N"; a
+MiSTer's BYE with reason 1 too. With a Mesen peer every compared frame is
+exact. Compared, not sent, for now (MNP_CRC=off|compare|send|mister).
+
+After a desync (either side's) the session is saved as the MiSTer's NPR3
+with Mesen's part after it (both players' inputs per frame, the first frame
+whose CRCs differ, both sides' CRCs): NetplayRecordings/<game> <date>
+<time>.npr in Mesen's folder; the OSD says where.
+
+During a session a DMA takes as long as in the core (its CPU.vhd: the
+8-clock DMA counter's next 7, 8 clocks a transfer, 8 per change of
+channel, the CPU back on its own cycle grid); Mesen's own made each DMA
+6 to 16 clocks longer, and the CPUs drifted apart through an NMI handler.
+
+Tests: the solo test logs each frame's CRC (MNP_CRCLOG), dumps its edges
+(MNP_CRCDUMP) and the bus (MNP_BUSLOG) for tools/snes_crc; MNP_TESTDESYNC
+changes this side's backdrop at a frame.
+---
+ Core/Core.vcxproj                     |   2 +
+ Core/Netplay/Mister/MisterNetplay.cpp | 231 +++++++++-
+ Core/Netplay/Mister/MisterNetplay.h   |  25 +-
+ Core/Netplay/Mister/MisterPowerOn.h   |  11 +
+ Core/Netplay/Mister/MisterSnesCrc.cpp | 635 ++++++++++++++++++++++++++
+ Core/Netplay/Mister/MisterSnesCrc.h   | 138 ++++++
+ Core/Netplay/Mister/MnpSession.cpp    |  76 ++-
+ Core/Netplay/Mister/MnpSession.h      |  40 ++
+ Core/SNES/SnesDmaController.cpp       |  68 +++
+ Core/SNES/SnesDmaController.h         |   1 +
+ Core/SNES/SnesMemoryManager.cpp       |  33 ++
+ Core/SNES/SnesMemoryManager.h         |   1 +
+ Core/SNES/SnesPpu.cpp                 |  23 +
+ 13 files changed, 1270 insertions(+), 14 deletions(-)
+ create mode 100644 Core/Netplay/Mister/MisterSnesCrc.cpp
+ create mode 100644 Core/Netplay/Mister/MisterSnesCrc.h
+
+diff --git a/Core/Core.vcxproj b/Core/Core.vcxproj
+index e6c3db11..f8647863 100644
+--- a/Core/Core.vcxproj
++++ b/Core/Core.vcxproj
+@@ -638,6 +638,7 @@
+     <ClInclude Include="Netplay\Mister\MisterBsx.h" />
+     <ClInclude Include="Netplay\Mister\MnpBsxNet.h" />
+     <ClInclude Include="Netplay\Mister\MnpBsxSave.h" />
++    <ClInclude Include="Netplay\Mister\MisterSnesCrc.h" />
+     <ClInclude Include="Netplay\Mister\MnpMd5.h" />
+     <ClInclude Include="Netplay\Mister\MnpProto.h" />
+     <ClInclude Include="Netplay\Mister\MnpSession.h" />
+@@ -1041,6 +1042,7 @@
+     <ClCompile Include="Netplay\Mister\MisterBsx.cpp" />
+     <ClCompile Include="Netplay\Mister\MnpBsxNet.cpp" />
+     <ClCompile Include="Netplay\Mister\MnpBsxSave.cpp" />
++    <ClCompile Include="Netplay\Mister\MisterSnesCrc.cpp" />
+     <ClCompile Include="Netplay\Mister\MnpMd5.cpp" />
+     <ClCompile Include="Netplay\Mister\MnpProto.cpp" />
+     <ClCompile Include="Netplay\Mister\MnpSession.cpp" />
+diff --git a/Core/Netplay/Mister/MisterNetplay.cpp b/Core/Netplay/Mister/MisterNetplay.cpp
+index 09f50a8e..1e0a29e3 100644
+--- a/Core/Netplay/Mister/MisterNetplay.cpp
++++ b/Core/Netplay/Mister/MisterNetplay.cpp
+@@ -13,10 +13,12 @@
+ #include "SNES/BaseCartridge.h"
+ #include "Netplay/Mister/MisterPowerOn.h"
+ #include "Netplay/Mister/MisterBsx.h"
++#include "Netplay/Mister/MisterSnesCrc.h"
+ #include "Utilities/FolderUtilities.h"
+ #include "Utilities/VirtualFile.h"
+ #include <stdio.h>
+ #include <stdlib.h>
++#include <ctime>
+ #include <random>
+ #include <tuple>
+ 
+@@ -116,10 +118,20 @@ void MisterNetplay::Shutdown()
+ 
+ MisterNetplay::MisterNetplay(Emulator* emu) : _emu(emu)
+ {
++	// SNES frame CRCs in a session (SPEC 6): compared with the MiSTer's, and
++	// sent to it. MNP_CRC=off|compare|send for tests.
++	_crcCompare = true;
++	_crcSend = false;
++	string crc = GetEnv("MNP_CRC");
++	if(crc == "off") { _crcCompare = false; _crcSend = false; }
++	else if(crc == "compare") { _crcCompare = true; _crcSend = false; }
++	else if(crc == "send") { _crcCompare = true; _crcSend = true; }
++	else if(crc == "mister") { _crcCompare = true; _crcSend = true; _crcAsMister = true; }   // tests: every CRC sent and compared at once, as a MiSTer does
+ 	string pad = GetEnv("MNP_TESTPAD"), log = GetEnv("MNP_TESTLOG");
+ 	if(!pad.empty()) _testPadSeed = (uint32_t)strtoul(pad.c_str(), nullptr, 10) | 1;
+ 	if(!log.empty()) _testLog = OpenWrite(log);
+ 	_quiet = !GetEnv("MNP_QUIET").empty();
++	_desyncAt = (uint32_t)strtoul(GetEnv("MNP_TESTDESYNC").c_str(), nullptr, 10);
+ 	string dump = GetEnv("MNP_DUMPAT");
+ 	if(size_t c = dump.find(':'); c != string::npos) { _dumpAt = (uint32_t)strtoul(dump.c_str(), nullptr, 10); _dumpPath = dump.substr(c + 1); }
+ 	string solo = GetEnv("MNP_SOLO"), hash = GetEnv("MNP_HASHLOG");
+@@ -135,6 +147,17 @@ MisterNetplay::MisterNetplay(Emulator* emu) : _emu(emu)
+ 		if(f) fclose(f);
+ 		if(_solo.empty()) _solo.emplace_back(0, 0, 0);
+ 		if(!hash.empty()) _hashLog = OpenWrite(hash);
++		// the solo test's frame CRCs, as the SNES core's netplay module computes
++		// them with these inputs (tools/snes_crc compares them with the core's):
++		// followed from the game's power-on (MNP_BLEND: the core's Pseudo
++		// Transparency on, which its simulation has off)
++		string crcLog = GetEnv("MNP_CRCLOG");
++		if(!crcLog.empty()) {
++			_crcLog = OpenWrite(crcLog);
++			MisterPowerOn::CoreTiming = true;   // as a session
++			MisterSnesCrc::SetDump(GetEnv("MNP_CRCDUMP"));
++			MisterSnesCrc::Enable([this](uint32_t f, uint32_t c, uint32_t r, const vector<vector<uint32_t>>& m) { FrameCrc(f, c, r, m); }, !GetEnv("MNP_BLEND").empty());
++		}
+ 		string wl = GetEnv("MNP_WRAMLOG");
+ #ifdef _MSC_VER
+ 		if(!wl.empty() && fopen_s(&_wramLog, wl.c_str(), "wb")) _wramLog = nullptr;
+@@ -152,6 +175,7 @@ MisterNetplay::~MisterNetplay()
+ 	if(_testLog) fclose(_testLog);
+ 	if(_hashLog) fclose(_hashLog);
+ 	if(_wramLog) fclose(_wramLog);
++	if(_crcLog) fclose(_crcLog);
+ }
+ 
+ void MisterNetplay::Message(const string& text)
+@@ -461,15 +485,172 @@ bool MisterNetplay::SoloInput(BaseControlDevice* device)
+ 		fwrite(w.Memory, 1, w.Size, _wramLog);
+ 		fflush(_wramLog);
+ 	}
++	if(_crcLog && _soloFrame == 0 && k > 0) {
++		// the first tick: frame 0 ran with the file's inputs for frame 0
++		uint16_t p1 = 0, p2 = 0;
++		for(auto& e : _solo) {
++			if(std::get<0>(e) == 0) { p1 = std::get<1>(e); p2 = std::get<2>(e); }
++		}
++		MisterSnesCrc::Run(p1, p2);
++	}
+ 	while(_soloAt < _solo.size() && std::get<0>(_solo[_soloAt]) <= k) {
+ 		_cur1 = std::get<1>(_solo[_soloAt]);
+ 		_cur2 = std::get<2>(_solo[_soloAt]);
+ 		_soloAt++;
+ 	}
++	if(_crcLog && k > _soloFrame) {
++		MisterSnesCrc::Tick(k, _cur1, _cur2);
++		_soloFrame = k;
++	}
+ 	WritePad(device, _cur1);
+ 	return true;
+ }
+ 
++// A frame's CRC from MisterSnesCrc (emulation thread, at the frame boundary):
++// the solo test logs it; a session keeps it for a recording and posts it to
++// the engine as the core posts CRC[k] into its mailbox ring
++void MisterNetplay::FrameCrc(uint32_t frame, uint32_t crc, uint32_t reasons, const vector<vector<uint32_t>>& moves)
++{
++	if(_crcLog) {
++		// the solo test: the CRC, the reasons, then each force blank change's
++		// moved CRCs (s = -MoveDots..MoveDots, tools/test_snes_crc.sh)
++		fprintf(_crcLog, "crc %u %08x %x", frame, crc, reasons);
++		for(const vector<uint32_t>& m : moves) {
++			fprintf(_crcLog, " ;");
++			for(uint32_t d : m) fprintf(_crcLog, " %08x", d);
++		}
++		fprintf(_crcLog, "\n");
++		fflush(_crcLog);
++		return;
++	}
++	{
++		std::lock_guard<std::mutex> r(_recLock);
++		if(frame != _recCrc.size()) return;   // (not this session's frame order)
++		_recCrc.push_back(crc);
++		// a recording marks a frame compared with its force blank moves (bit 31)
++		_recReasons.push_back(reasons | (!moves.empty() ? 0x80000000u : 0));
++		_recMoves[frame % MovesKept] = { frame, moves };
++	}
++	std::lock_guard<std::mutex> g(_link);
++	if(_state != FS_RUN) return;
++	uint32_t hi = (frame & 0xFFFF) << 16 | crc >> 16, lo = (frame & 0xFFFF) << 16 | (crc & 0xFFFF);
++	_mb.wr(ring_off(MB_CRC, frame), (uint64_t)hi << 32 | lo);
++}
++
++// The engine's questions (netplay thread): does Mesen compute frame f's CRC as
++// the core does: exactly, or but for where force blank changes (then the
++// core's CRC must be one of those the changes moved give), or not (neither
++// sent nor compared)?
++netplay::Session::CrcKind MisterNetplay::CrcKind(uint32_t frame)
++{
++	std::lock_guard<std::mutex> r(_recLock);
++	if(frame >= _recReasons.size()) return netplay::Session::CRC_SKIP;
++	if(_crcAsMister) return netplay::Session::CRC_EXACT;
++	uint32_t reasons = _recReasons[frame];
++	// a Mesen peer computes the same CRC to the edge (and waits for ours as we
++	// would for its)
++	if(reasons == 0) return netplay::Session::CRC_EXACT;
++	if(reasons == 0x80000000u) return _peerMesen ? netplay::Session::CRC_EXACT : netplay::Session::CRC_MATCH;
++	if((reasons & ~0x80000000u & ~MisterSnesCrc::TimingReasons) == 0) return _peerMesen ? netplay::Session::CRC_EXACT : netplay::Session::CRC_RISKY;
++	return netplay::Session::CRC_SKIP;
++}
++
++bool MisterNetplay::CrcMatches(uint32_t frame, uint32_t peer)
++{
++	std::lock_guard<std::mutex> r(_recLock);
++	if(frame >= _recCrc.size() || _recMoves[frame % MovesKept].first != frame) return false;
++	return MisterSnesCrc::Matches(_recCrc[frame], _recMoves[frame % MovesKept].second, peer);
++}
++
++// After a desync (seen here or by the peer): the session as the MiSTer records
++// it, so it can be played again to find where the two machines parted
++// (NetplayRecordings/<game> <date> <time>.npr in Mesen's folder).
++//   "NPR3", rom md5[16], u8 delay, u8 system (1), u32 frames, u16 joy[frames],
++//   u32 crcs, u32 crc[crcs]: the MiSTer's own format (its SPEC 10.4); joy[j] is
++//   player 1's input in frame j + delay (a MiSTer's replay feeds joy[j] to
++//   frame j + delay as player 1; player 2 it cannot), crc[k] Mesen's CRC of
++//   frame k. MiSTer readers stop there. Then Mesen's own part:
++//   "MNP1", u32 desync frame (the first frame whose CRCs differ, 0xFFFFFFFF
++//   when unknown), u32 frames, u16 p1[frames], u16 p2[frames] (the inputs
++//   each frame started with, as both machines applied them), u32 crcs,
++//   {u32 crc, u32 reasons}[crcs] (Mesen's CRCs and why one may not be exact,
++//   MisterSnesCrc::Reason; 0 = exact, 0x80000000 = exact but for where force
++//   blank changes: both compared), u32 peer crcs, {u32 frame, u32 crc}[n] (the
++//   other side's CRCs as they came).
++void MisterNetplay::SaveRecording(const netplay::Session& s, const string& game, const netplay::LocalInfo& li)
++{
++	vector<uint16_t> p1, p2;
++	vector<uint32_t> crc, reasons;
++	vector<std::pair<uint32_t, uint32_t>> peer;
++	{
++		std::lock_guard<std::mutex> r(_recLock);
++		p1 = _recP1; p2 = _recP2; crc = _recCrc; reasons = _recReasons; peer = _recPeer;
++	}
++	// the first frame whose CRCs differ: the engine's, else from the CRCs
++	// both sides have (the peer may have stopped first)
++	uint32_t first = s.desync_frame();
++	if(first == UINT32_MAX) {
++		for(auto& e : peer) {
++			if(e.first >= crc.size() || e.first >= first) continue;
++			bool differs = reasons[e.first] == 0 ? crc[e.first] != e.second
++			             : reasons[e.first] == 0x80000000u ? !CrcMatches(e.first, e.second) : false;
++			if(differs) first = e.first;
++		}
++	}
++
++	std::time_t now = std::time(nullptr);
++	std::tm tm {};
++#ifdef _MSC_VER
++	localtime_s(&tm, &now);
++#else
++	localtime_r(&now, &tm);
++#endif
++	char stamp[32];
++	std::strftime(stamp, sizeof(stamp), "%Y-%m-%d %H-%M-%S", &tm);
++	string folder = FolderUtilities::CombinePath(FolderUtilities::GetHomeFolder(), "NetplayRecordings");
++	FolderUtilities::CreateFolder(folder);
++	string name = game + " " + stamp + ".npr";
++	string path = FolderUtilities::CombinePath(folder, name);
++
++	vector<uint8_t> out;
++	auto put = [&out](const void* p, size_t n) { const uint8_t* b = (const uint8_t*)p; out.insert(out.end(), b, b + n); };
++	auto put32 = [&put](uint32_t v) { uint8_t b[4] = { (uint8_t)v, (uint8_t)(v >> 8), (uint8_t)(v >> 16), (uint8_t)(v >> 24) }; put(b, 4); };
++	auto put16 = [&put](uint16_t v) { uint8_t b[2] = { (uint8_t)v, (uint8_t)(v >> 8) }; put(b, 2); };
++	uint8_t delay = s.delay(), sys = SYS_SNES;
++	put("NPR3", 4);
++	put(li.rom_md5, 16);
++	put(&delay, 1);
++	put(&sys, 1);
++	uint32_t n = p1.size() > delay ? (uint32_t)(p1.size() - delay) : 0;
++	put32(n);
++	for(uint32_t j = 0; j < n; j++) put16(p1[j + delay]);
++	put32((uint32_t)crc.size());
++	for(uint32_t c : crc) put32(c);
++	put("MNP1", 4);
++	put32(first);
++	put32((uint32_t)p1.size());
++	for(uint16_t v : p1) put16(v);
++	for(uint16_t v : p2) put16(v);
++	put32((uint32_t)crc.size());
++	for(size_t i = 0; i < crc.size(); i++) { put32(crc[i]); put32(reasons[i]); }
++	put32((uint32_t)peer.size());
++	for(auto& e : peer) { put32(e.first); put32(e.second); }
++
++#ifdef _MSC_VER
++	FILE* f = nullptr;
++	if(fopen_s(&f, path.c_str(), "wb")) f = nullptr;
++#else
++	FILE* f = fopen(path.c_str(), "wb");
++#endif
++	bool ok = f && fwrite(out.data(), 1, out.size(), f) == out.size();
++	if(f) fclose(f);
++	char text[200];
++	if(!ok) snprintf(text, sizeof(text), "Netplay: could not save the recording (NetplayRecordings/%s)", name.c_str());
++	else if(first != UINT32_MAX) snprintf(text, sizeof(text), "Netplay: DESYNC at frame %u, recording in Mesen's folder: NetplayRecordings/%s", first, name.c_str());
++	else snprintf(text, sizeof(text), "Netplay: DESYNC, recording in Mesen's folder: NetplayRecordings/%s", name.c_str());
++	Message(text);
++}
++
+ bool MisterNetplay::SetInput(BaseControlDevice* device)
+ {
+ 	if(!_solo.empty() && !_running) return SoloInput(device);
+@@ -504,6 +685,19 @@ bool MisterNetplay::SetInput(BaseControlDevice* device)
+ 		if(!_running || _quit) return false;
+ 		if(_state == FS_RUN && Fetch(_frame + 1, &p1, &p2)) {
+ 			uint16_t local = ReadPad(device);
++			if(_sys == SYS_SNES) {
++				// the core's CRC: frame 0 is its input alone; tick k starts frame
++				// k with INPUT[k] (the frame boundary is a dot later, in the PPU)
++				std::lock_guard<std::mutex> r(_recLock);
++				if(_frame == 0) {
++					MisterSnesCrc::Run(_cur1, _cur2);
++					_recP1.push_back(_cur1);
++					_recP2.push_back(_cur2);
++				}
++				MisterSnesCrc::Tick(_frame + 1, p1, p2);
++				_recP1.push_back(p1);
++				_recP2.push_back(p2);
++			}
+ 			_frame++;
+ 			_cur1 = p1; _cur2 = p2;
+ 			PostLocal(_frame, local);
+@@ -518,6 +712,11 @@ bool MisterNetplay::SetInput(BaseControlDevice* device)
+ 			}
+ 			_reloaded = false;
+ 			Status();
++			if(_desyncAt && _frame == _desyncAt && _sys == SYS_SNES) {
++				// test: this side's picture parts from the other's (CGRAM's colour 0, the backdrop)
++				ConsoleMemoryInfo cg = _emu->GetMemory(MemoryType::SnesCgRam);
++				if(cg.Size >= 2) { ((uint8_t*)cg.Memory)[0] ^= 0x1F; ((uint8_t*)cg.Memory)[1] ^= 0x7C; }
++			}
+ 			if(_dumpAt && _frame == _dumpAt) {
+ 				ConsoleMemoryInfo ram = _emu->GetMemory(_sys == SYS_SNES ? MemoryType::SnesWorkRam : MemoryType::NesInternalRam);
+ #ifdef _MSC_VER
+@@ -579,6 +778,7 @@ void MisterNetplay::ApplySettings(const netplay::LocalInfo& li)
+ 		es->SetSnesConfig(cfg);
+ 		MisterPowerOn::Wram = s.wram & 3;
+ 		MisterPowerOn::Aram = s.aram & 3;
++		MisterPowerOn::CoreTiming = true;
+ 		es->SetEmulationConfig(emu);
+ 		return;
+ 	}
+@@ -653,6 +853,7 @@ void MisterNetplay::RestoreSettings()
+ 	es->SetSnesConfig(scfg);
+ 	MisterPowerOn::Wram = -1;
+ 	MisterPowerOn::Aram = -1;
++	MisterPowerOn::CoreTiming = false;
+ 	EmulationConfig emu = es->GetEmulationConfig();
+ 	emu.RunAheadFrames = _savedRunAhead;
+ 	es->SetEmulationConfig(emu);
+@@ -699,6 +900,17 @@ void MisterNetplay::Run()
+ 	Session s(_cfg.host ? M_HOST : M_JOIN, _cfg.delay, _mb, &udp, nullptr, seed);
+ 	s.set_adopt_peer(true);
+ 	s.set_local(li);
++	if(_sys == SYS_SNES) {
++		s.set_crc_policy(_crcSend, _crcCompare, [this](uint32_t f) { return CrcKind(f); },
++		                 [this](uint32_t f, uint32_t peer) { return CrcMatches(f, peer); }, RiskyStrikes);
++		s.set_peer_crc_hook([this](uint32_t f, uint32_t c) {
++			std::lock_guard<std::mutex> r(_recLock);
++			_recPeer.emplace_back(f, c);
++		});
++	}
++	bool crcOn = false;
++	_peerMesen = false;
++	bool peerAsMister = GetEnv("MNP_CRCPEER") == "mister";
+ 
+ 	uint32_t seenMsg = 0;
+ 	bool left = false;
+@@ -711,6 +923,10 @@ void MisterNetplay::Run()
+ 		s.step(now);
+ 		LinkStep();
+ 
++		// the peer's core build (taken over in the handshake): "Mesen" or a MiSTer's
++		// (MNP_CRCPEER=mister, tests: a Mesen peer as if it were a MiSTer)
++		if(s.phase() >= PH_ARM) _peerMesen = memcmp(s.local().core_build, "Mesen\0", 6) == 0 && !peerAsMister;
++
+ 		if(s.reload_requested()) {
+ 			// Only once the emulation runs (it has polled this console's input):
+ 			// a power cycle while Mesen is still loading the game (an automatic
+@@ -721,6 +937,17 @@ void MisterNetplay::Run()
+ 			if(_quit) break;
+ 			// the MiSTer reloads the ROM; here: the same power-on settings, then a power cycle
+ 			ApplySettings(s.local());
++			if(_sys == SYS_SNES) {
++				// the core's frame CRC, from the new console's power-on (with the
++				// MiSTer's Pseudo Transparency: status [16] off = blend)
++				{
++					std::lock_guard<std::mutex> r(_recLock);
++					_recP1.clear(); _recP2.clear(); _recCrc.clear(); _recReasons.clear(); _recPeer.clear();
++					for(auto& m : _recMoves) m = {};
++				}
++				MisterSnesCrc::Enable([this](uint32_t f, uint32_t c, uint32_t r, const vector<vector<uint32_t>>& m) { FrameCrc(f, c, r, m); }, s.local().snes.blend_off == 0);
++				crcOn = true;
++			}
+ 			{
+ 				std::lock_guard<std::mutex> g(_link);
+ 				_oldConsole = _emu->GetConsole().get();
+@@ -740,7 +967,7 @@ void MisterNetplay::Run()
+ 		_sDelay = s.delay();
+ 		if(_testLog && now - tStats >= 2000 && s.phase() == PH_RUN) {
+ 			tStats = now;
+-			fprintf(_testLog, "# stats server=%d peer=%d direct=%d margin=%.1f stalls=%d delay=%d\n", (int)_sSrvRtt, (int)_sPeerRtt, (int)_sDirect, _sMargin10 / 10.0, (int)_sStalls, (int)_sDelay);
++			fprintf(_testLog, "# stats server=%d peer=%d direct=%d margin=%.1f stalls=%d delay=%d crc_checked=%u crc_risky_differed=%u\n", (int)_sSrvRtt, (int)_sPeerRtt, (int)_sDirect, _sMargin10 / 10.0, (int)_sStalls, (int)_sDelay, s.crc_checked(), s.crc_risky_differed());
+ 			fflush(_testLog);
+ 		}
+ 		if(s.msg_seq() != seenMsg) {
+@@ -756,6 +983,7 @@ void MisterNetplay::Run()
+ 		if(s.phase() == PH_DONE && !left) {
+ 			left = true;
+ 			udp.Leave();
++			if(_sys == SYS_SNES && (s.desync_frame() != UINT32_MAX || s.peer_desync())) SaveRecording(s, game, li);
+ 		}
+ 		std::this_thread::sleep_for(std::chrono::milliseconds(1));
+ 	}
+@@ -766,5 +994,6 @@ void MisterNetplay::Run()
+ 		_state = FS_IDLE;
+ 		_reloaded = false;
+ 	}
++	if(crcOn) MisterSnesCrc::Disable();
+ 	_running = false;
+ }
+diff --git a/Core/Netplay/Mister/MisterNetplay.h b/Core/Netplay/Mister/MisterNetplay.h
+index b1b2c908..5e4e35e3 100644
+--- a/Core/Netplay/Mister/MisterNetplay.h
++++ b/Core/Netplay/Mister/MisterNetplay.h
+@@ -10,8 +10,10 @@
+ // ports, waiting when it has not arrived yet. A session starts with a power
+ // cycle with the same power-on settings as the MiSTer peer (NES: RAM $00/$FF,
+ // NTSC/PAL; SNES: region, the audio clock, the WRAM and ARAM fill patterns;
+-// no random power-on state). Mesen sends no CRCs, so there is no per-frame
+-// checksum.
++// no random power-on state).
++// SNES: Mesen computes the SNES core's per-frame CRC (MisterSnesCrc) and
++// checks it against the CRCs the MiSTer sends; a difference stops the session
++// and saves a recording (NetplayRecordings/). NES has no CRC.
+ #pragma once
+ #include "pch.h"
+ #include <atomic>
+@@ -84,6 +86,10 @@ private:
+ 	bool IsPad(BaseControlDevice* device);
+ 	uint32_t HashRam();
+ 	bool SoloInput(BaseControlDevice* device);
++	void FrameCrc(uint32_t frame, uint32_t crc, uint32_t reasons, const vector<vector<uint32_t>>& moves);
++	netplay::Session::CrcKind CrcKind(uint32_t frame);
++	bool CrcMatches(uint32_t frame, uint32_t peer);
++	void SaveRecording(const netplay::Session& s, const string& game, const netplay::LocalInfo& li);
+ 
+ 	Emulator* _emu;
+ 	MisterNetplayConfig _cfg;
+@@ -120,8 +126,23 @@ private:
+ 	FILE* _hashLog = nullptr;
+ 	FILE* _wramLog = nullptr;  // MNP_WRAMLOG=<file>: the solo test's whole WRAM at every tick (128 KB each)
+ 	uint32_t _dumpAt = 0;      // MNP_DUMPAT=<frame>:<file>: the RAM (SNES WRAM, NES internal RAM) at that tick of a session
++	uint32_t _desyncAt = 0;    // MNP_TESTDESYNC=<frame> (tests): an SNES session's backdrop colour changed here at that tick
++	std::atomic<bool> _peerMesen { false };   // the peer is a Mesen: the same CRC to the edge, no force blank moves
+ 	string _dumpPath;
+ 
++	// SNES frame CRCs (MisterSnesCrc) and what a recording of the session
++	// keeps: the inputs each frame started with (INPUT[k]), this side's CRCs
++	// and why one may not be exact, the peer's CRCs as they came
++	std::mutex _recLock;
++	vector<uint16_t> _recP1, _recP2;
++	vector<uint32_t> _recCrc, _recReasons;
++	static constexpr uint32_t RiskyStrikes = 30;   // frames off by the CPU's timing that may differ in a row before it is a desync
++	static constexpr uint32_t MovesKept = 4096;   // frames whose force blank moves are kept (far more than a delay)
++	vector<std::pair<uint32_t, vector<vector<uint32_t>>>> _recMoves = vector<std::pair<uint32_t, vector<vector<uint32_t>>>>(MovesKept);
++	vector<std::pair<uint32_t, uint32_t>> _recPeer;
++	bool _crcSend = false, _crcCompare = false, _crcAsMister = false;
++	FILE* _crcLog = nullptr;   // the solo test's CRCs (MNP_CRCLOG=<file>): "crc <frame> <crc> <reasons>"
++
+ 	std::mutex _msgLock;
+ 	string _status;
+ 
+diff --git a/Core/Netplay/Mister/MisterPowerOn.h b/Core/Netplay/Mister/MisterPowerOn.h
+index d0fcba32..b028b3e0 100644
+--- a/Core/Netplay/Mister/MisterPowerOn.h
++++ b/Core/Netplay/Mister/MisterPowerOn.h
+@@ -12,6 +12,17 @@ struct MisterPowerOn
+ 	static inline std::atomic<int> Wram { -1 };
+ 	static inline std::atomic<int> Aram { -1 };
+ 
++	// The core's timing where Mesen's differs (a session and the solo test):
++	// a DMA takes as long as in the core's CPU.vhd (SnesDmaController)
++	static inline std::atomic<bool> CoreTiming { false };
++	// the core's DMA clock against Mesen's master clock: it takes the bus
++	// where (master clock - DmaPhase - 1) is a multiple of 8. Measured
++	// against the core's simulation (tools/snes_crc --trace): with 6 its
++	// transfers fall on the same multiples of 8 as Mesen's own DMA and HDMA,
++	// as the core's own DMA and HDMA do (even: Mesen's master clock moves in
++	// steps of two)
++	static inline int DmaPhase = 6;
++
+ 	// The fill byte at address a, as SNES.sv's wram_fill_data/aram_fill_data
+ 	static uint8_t Byte(int pattern, uint32_t a)
+ 	{
+diff --git a/Core/Netplay/Mister/MisterSnesCrc.cpp b/Core/Netplay/Mister/MisterSnesCrc.cpp
+new file mode 100644
+index 00000000..8416853e
+--- /dev/null
++++ b/Core/Netplay/Mister/MisterSnesCrc.cpp
+@@ -0,0 +1,635 @@
++#include "pch.h"
++#include "Netplay/Mister/MisterSnesCrc.h"
++#include <mutex>
++#include <algorithm>
++#include <set>
++#include <unordered_set>
++#include <stdio.h>
++#include <string.h>
++#include <stdlib.h>
++
++namespace {
++
++// CRC-32 as rtl/netplay.sv's crc_byte(): reflected, polynomial 0xEDB88320,
++// no final XOR
++struct CrcTable
++{
++	uint32_t t[256];
++	uint32_t s[4][256];   // slicing by four: two edges at a time
++	CrcTable()
++	{
++		for(uint32_t i = 0; i < 256; i++) {
++			uint32_t c = i;
++			for(int k = 0; k < 8; k++) c = (c & 1) ? (c >> 1) ^ 0xEDB88320u : c >> 1;
++			t[i] = c;
++		}
++		for(uint32_t i = 0; i < 256; i++) {
++			s[0][i] = t[i];
++			for(int k = 1; k < 4; k++) s[k][i] = (s[k - 1][i] >> 8) ^ t[s[k - 1][i] & 0xFF];
++		}
++	}
++};
++const CrcTable _table;
++
++inline uint32_t CrcByte(uint32_t c, uint8_t d) { return (c >> 8) ^ _table.t[(c ^ d) & 0xFF]; }
++
++// The CRC of edges (two bytes each, low byte first)
++uint32_t CrcEdges(uint32_t c, const uint16_t* e, int n)
++{
++	int i = 0;
++	for(; i + 1 < n; i += 2) {
++		c ^= (uint32_t)e[i] | (uint32_t)e[i + 1] << 16;
++		c = _table.s[3][c & 0xFF] ^ _table.s[2][(c >> 8) & 0xFF] ^ _table.s[1][(c >> 16) & 0xFF] ^ _table.s[0][c >> 24];
++	}
++	for(; i < n; i++) c = CrcByte(CrcByte(c, (uint8_t)e[i]), (uint8_t)(e[i] >> 8));
++	return c;
++}
++
++// crc_joy(): p1[7:0], {p2[3:0], p1[11:8]}, p2[11:4] into the initial value
++uint32_t CrcJoy(uint16_t p1, uint16_t p2)
++{
++	uint32_t c = CrcByte(0xFFFFFFFFu, (uint8_t)p1);
++	c = CrcByte(c, (uint8_t)(((p2 & 0xF) << 4) | ((p1 >> 8) & 0xF)));
++	return CrcByte(c, (uint8_t)(p2 >> 4));
++}
++
++// The CRC is linear: two frames that differ only in some edges have CRCs that
++// differ by the CRC (from zero) of the difference, moved on by the bytes that
++// follow it. Moving on by n zero bytes is the n-th power of the zero-byte step,
++// a 32x32 matrix over GF(2) (a column per bit).
++struct Gf2
++{
++	uint32_t pow2[24][32];   // the zero-byte step to the power 2^k
++
++	static uint32_t Apply(const uint32_t* m, uint32_t v)
++	{
++		uint32_t r = 0;
++		for(int i = 0; v; i++, v >>= 1) {
++			if(v & 1) r ^= m[i];
++		}
++		return r;
++	}
++
++	Gf2()
++	{
++		for(int i = 0; i < 32; i++) {
++			uint32_t c = 1u << i;
++			pow2[0][i] = (c >> 8) ^ _table.t[c & 0xFF];
++		}
++		for(int k = 1; k < 24; k++) {
++			for(int i = 0; i < 32; i++) pow2[k][i] = Apply(pow2[k - 1], pow2[k - 1][i]);
++		}
++	}
++
++	// v moved on by n zero bytes
++	uint32_t Zeros(uint32_t v, uint32_t n) const
++	{
++		for(int k = 0; n; k++, n >>= 1) {
++			if(n & 1) v = Apply(pow2[k], v);
++		}
++		return v;
++	}
++};
++const Gf2 _gf2;
++
++// The CRC from zero of one edge's two bytes
++uint32_t Crc0(uint16_t color)
++{
++	return CrcByte(CrcByte(0, (uint8_t)color), (uint8_t)(color >> 8));
++}
++
++// An INIDISP write: force blank as the core's PPU takes it, from this dot of
++// this line on (dot >= 340: the next line)
++struct Event
++{
++	uint16_t line;
++	uint16_t dot;
++	bool blank;
++};
++constexpr uint16_t NextLine = 0xFFFF;
++
++// A force blank change outside the visible dots while the PPU holds a colour
++// that is not black: where it lands depends on where the CPU writes INIDISP,
++// which may be a few dots apart on the core and in Mesen (their CPUs are not
++// cycle for cycle alike: a game's wait for the sound CPU or for the NMI ends
++// at a slightly different time)
++struct Edge
++{
++	uint32_t at;          // the frame's first edge (a rising one) with the new state
++	uint16_t sub, main;   // the colour held (rising, falling edge)
++	uint32_t lo, hi;      // the held colour and no other change between lo and hi
++	bool loEdge, hiEdge;  // lo, hi: another change (else a visible pixel or the frame's start or end)
++};
++
++// The core's dot (H_CNT) at master clock c of a line: four clocks a dot,
++// dots 323 and 327 six (rtl/PPU.vhd DOT_CYCLES)
++uint16_t DotAt(int c)
++{
++	if(c < 1292) return (uint16_t)(c >> 2);
++	if(c < 1298) return 323;
++	if(c < 1310) return (uint16_t)(324 + ((c - 1298) >> 2));
++	if(c < 1316) return 327;
++	return (uint16_t)(328 + ((c - 1316) >> 2));
++}
++
++struct State
++{
++	MisterSnesCrc::Sink sink;
++	bool blend = false;
++
++	// the frame being hashed
++	bool running = false;      // Run() was called: frames end and go to the sink
++	bool live = false;         // its edges are hashed (not in frame 0)
++	uint32_t frame = 0;
++	uint32_t crc = 0;
++	uint32_t reasons = 0;
++	uint32_t sample = 0;       // the next edge's index in the frame
++	vector<Edge> edges;        // its force blank changes that may move
++	bool tickPending = false;  // a tick waits for the frame boundary
++	uint32_t tickFrame = 0;
++	uint16_t tickP1 = 0, tickP2 = 0;
++
++	// the line being rendered: the core's colour of each pixel on the rising
++	// (sub) and falling (main) edge, and whether the core may have latched
++	// another colour than Mesen's black (rendered under force blank)
++	int lineScanline = -1;
++	uint16_t lineSub[256] = {}, lineMain[256] = {};
++	bool lineUnknown[256] = {};
++	bool lineBlanked[256] = {};   // rendered under force blank
++	uint32_t lineReasons = 0;
++	int lineCgram = -1;           // the line CGRAM's address or data was written on
++
++	// the PPU's output registers (BRIGHT_SUB/BRIGHT_MAIN) and force blank
++	// (BG_FORCE_BLANK); after a reset black and on
++	uint16_t heldSub = 0, heldMain = 0;
++	bool heldUnknown = false;
++	bool blank = true;
++	uint32_t holdFrom = 0;     // the edge from which the colour is held (or the frame's start)
++	vector<Event> events;
++
++	std::set<uint32_t> dumpFrames;
++	string dumpDir;
++	FILE* dump = nullptr;
++
++	uint64_t lines = 4;   // lines since Enable() (the HDMA race's clock: lines * 340 + dot)
++};
++
++// HDMA races: when each WRAM byte was last written by the CPU and read by
++// HDMA. Touched on every CPU write to WRAM, so without the lock (only the
++// emulation thread writes them; a stale value only matters to a frame of the
++// console before a session's power cycle).
++uint32_t _wramWritten[0x20000];
++uint32_t _hdmaRead[0x20000];
++
++State _s;
++std::mutex _lock;
++
++uint16_t Rgb(uint16_t c, uint8_t mb)
++{
++	return (uint16_t)(MisterSnesCrc::Bright(mb, c & 0x1F) | MisterSnesCrc::Bright(mb, (c >> 5) & 0x1F) << 5 | MisterSnesCrc::Bright(mb, (c >> 10) & 0x1F) << 10);
++}
++
++// The held colour's stretch ends at edge `at` (a pixel latched, or the frame's
++// end): its last force blank change may move up to there
++void EndHold(uint32_t at)
++{
++	if(!_s.edges.empty() && _s.edges.back().hi == UINT32_MAX) {
++		_s.edges.back().hi = at;
++		_s.edges.back().hiEdge = false;
++	}
++}
++
++// Force blank changes at edge `at` (the rising edge of a dot outside the visible ones)
++void BlankChange(uint32_t at)
++{
++	if(!_s.live || (_s.heldSub == 0 && _s.heldMain == 0)) return;   // black either way
++	uint32_t lo = _s.holdFrom;
++	bool loEdge = false;
++	if(!_s.edges.empty() && _s.edges.back().hi == UINT32_MAX) {
++		_s.edges.back().hi = at;
++		_s.edges.back().hiEdge = true;
++		lo = _s.edges.back().at;
++		loEdge = true;
++	}
++	_s.edges.push_back({ at, _s.heldSub, _s.heldMain, lo, UINT32_MAX, loEdge, false });
++}
++
++struct Finished
++{
++	uint32_t frame, crc, reasons;
++	vector<vector<uint32_t>> moves;
++};
++
++// What each of the frame's force blank changes gives the CRC moved by -W..W
++// dots (index s + W): the edges that turn between black and the held colour
++void FrameMoves(uint32_t samples, Finished* done)
++{
++	constexpr int W = MisterSnesCrc::MoveDots;
++	for(Edge& e : _s.edges) {
++		if(e.hi == UINT32_MAX) { e.hi = samples; e.hiEdge = false; }
++		// a visible pixel or the frame's start or end nearer than W dots, or
++		// another change nearer than 2W (both may move): the core's change may
++		// lie beyond it
++		uint32_t before = e.loEdge ? 4 * W + 1 : 2 * W + 1, after = e.hiEdge ? 4 * W + 1 : 2 * W + 1;
++		if(e.at < e.lo + before || (uint64_t)e.at + after > e.hi) done->reasons |= MisterSnesCrc::BlankNearEdge;
++	}
++	if(_s.edges.size() > 3) done->reasons |= MisterSnesCrc::ManyBlanks;
++	// moves for a frame that is otherwise only off by timing too (it is still compared)
++	if((done->reasons & ~MisterSnesCrc::TimingReasons) || _s.edges.size() > 3) return;
++
++	for(const Edge& e : _s.edges) {
++		// each edge's contribution at its place: c[j - first] for edge j
++		// (near the frame's ends: only the moves that stay in it)
++		if(e.at < 2 * W || (uint64_t)e.at + 2 * W > samples) { done->reasons |= MisterSnesCrc::BlankNearEdge; done->moves.clear(); return; }
++		uint32_t first = e.at - 2 * W, last = e.at + 2 * W - 1;
++		vector<uint32_t> c(4 * W);
++		uint32_t ur = Crc0(e.sub), uf = Crc0(e.main);
++		uint32_t pr = _gf2.Zeros(ur, 2 * (samples - 1 - last)), pf = _gf2.Zeros(uf, 2 * (samples - 1 - last));
++		for(int64_t j = last; j >= (int64_t)first; j--) {
++			// frame edge 0 is a falling one (the core does not hash the rising
++			// edge it ticks on): rising edges have odd indexes
++			c[(size_t)(j - first)] = (j & 1) ? pr : pf;
++			pr = _gf2.Zeros(pr, 2);
++			pf = _gf2.Zeros(pf, 2);
++		}
++		vector<uint32_t> moves(2 * W + 1, 0);
++		uint32_t acc = 0;
++		for(int s = 1; s <= W; s++) {
++			acc ^= c[2 * W + 2 * s - 2] ^ c[2 * W + 2 * s - 1];   // later: [at, at + 2s) keep the old state
++			moves[W + s] = acc;
++		}
++		acc = 0;
++		for(int s = 1; s <= W; s++) {
++			acc ^= c[2 * W - 2 * s] ^ c[2 * W - 2 * s + 1];       // earlier: [at - 2s, at) take the new state
++			moves[W - s] = acc;
++		}
++		done->moves.push_back(std::move(moves));
++	}
++}
++
++// The core's tick: the frame being hashed ends (to the sink, if counted) and
++// the tick's frame starts as the CRC of its input.
++bool Boundary(Finished* done)
++{
++	bool any = false;
++	if(_s.running) {
++		done->frame = _s.frame;
++		done->crc = _s.crc;
++		done->reasons = _s.reasons;
++		done->moves.clear();
++		if(_s.live) FrameMoves(_s.sample, done);
++		any = true;
++	}
++	if(_s.dump) { fclose(_s.dump); _s.dump = nullptr; }
++	_s.frame = _s.tickFrame;
++	_s.crc = CrcJoy(_s.tickP1, _s.tickP2);
++	_s.reasons = 0;
++	_s.sample = 0;
++	_s.edges.clear();
++	_s.holdFrom = 0;
++	_s.live = _s.running;
++	_s.tickPending = false;
++	if(_s.live && _s.dumpFrames.count(_s.frame)) {
++		string path = _s.dumpDir + "/mesen_" + std::to_string(_s.frame) + ".bin";
++#ifdef _MSC_VER
++		if(fopen_s(&_s.dump, path.c_str(), "wb")) _s.dump = nullptr;
++#else
++		_s.dump = fopen(path.c_str(), "wb");
++#endif
++	}
++	return any;
++}
++
++}
++
++void MisterSnesCrc::Enable(Sink sink, bool blend)
++{
++	std::lock_guard<std::mutex> g(_lock);
++	if(_s.dump) { fclose(_s.dump); _s.dump = nullptr; }
++	std::set<uint32_t> dumpFrames = std::move(_s.dumpFrames);
++	string dumpDir = std::move(_s.dumpDir);
++	_s = State();
++	memset(_wramWritten, 0, sizeof(_wramWritten));
++	memset(_hdmaRead, 0, sizeof(_hdmaRead));
++	_s.sink = std::move(sink);
++	_s.blend = blend;
++	_s.dumpFrames = std::move(dumpFrames);
++	_s.dumpDir = std::move(dumpDir);
++	_busLog = getenv("MNP_BUSLOG") != nullptr;
++	_enabled = true;
++}
++
++void MisterSnesCrc::Disable()
++{
++	std::lock_guard<std::mutex> g(_lock);
++	_enabled = false;
++	if(_s.dump) { fclose(_s.dump); _s.dump = nullptr; }
++	_s.sink = nullptr;
++}
++
++void MisterSnesCrc::Run(uint16_t p1, uint16_t p2)
++{
++	std::lock_guard<std::mutex> g(_lock);
++	_s.running = true;
++	_s.live = false;
++	_s.frame = 0;
++	_s.crc = CrcJoy(p1, p2);
++	_s.reasons = 0;
++}
++
++void MisterSnesCrc::Tick(uint32_t frame, uint16_t p1, uint16_t p2)
++{
++	std::lock_guard<std::mutex> g(_lock);
++	_s.tickPending = true;
++	_s.tickFrame = frame;
++	_s.tickP1 = p1;
++	_s.tickP2 = p2;
++}
++
++void MisterSnesCrc::PowerOn()
++{
++	std::lock_guard<std::mutex> g(_lock);
++	_s.lineScanline = -1;
++	_s.heldSub = _s.heldMain = 0;
++	_s.heldUnknown = false;
++	_s.blank = true;
++	_s.events.clear();
++}
++
++bool MisterSnesCrc::Matches(uint32_t crc, const vector<vector<uint32_t>>& moves, uint32_t peer)
++{
++	uint32_t d = crc ^ peer;
++	switch(moves.size()) {
++		case 0: return d == 0;
++		case 1: return std::find(moves[0].begin(), moves[0].end(), d) != moves[0].end();
++		case 2: {
++			std::unordered_set<uint32_t> a(moves[0].begin(), moves[0].end());
++			for(uint32_t b : moves[1]) {
++				if(a.count(d ^ b)) return true;
++			}
++			return false;
++		}
++		case 3: {
++			std::unordered_set<uint32_t> a(moves[0].begin(), moves[0].end());
++			for(uint32_t b : moves[1]) {
++				for(uint32_t c : moves[2]) {
++					if(a.count(d ^ b ^ c)) return true;
++				}
++			}
++			return false;
++		}
++		default: return false;
++	}
++}
++
++void MisterSnesCrc::SetDump(const string& spec)
++{
++	std::lock_guard<std::mutex> g(_lock);
++	size_t colon = spec.rfind(':');
++	if(colon == string::npos) return;
++	_s.dumpDir = spec.substr(colon + 1);
++	string list = spec.substr(0, colon);
++	size_t pos = 0;
++	while(pos < list.size()) {
++		size_t end = list.find(',', pos);
++		if(end == string::npos) end = list.size();
++		_s.dumpFrames.insert((uint32_t)strtoul(list.substr(pos, end - pos).c_str(), nullptr, 10));
++		pos = end + 1;
++	}
++}
++
++namespace {
++FILE* _busFile = nullptr;
++uint32_t _bus0 = 0, _bus1 = 0;
++}
++
++void MisterSnesCrc::BusLog(char kind, uint32_t addr, uint8_t value, uint16_t scanline, uint16_t hClock, uint64_t masterClock)
++{
++	if(!_busFile) {
++		const char* spec = getenv("MNP_BUSLOG");
++		if(!spec) { _busLog = false; return; }
++		string sp = spec;
++		size_t a = sp.find(':'), b = sp.find(':', a + 1);
++		_bus0 = (uint32_t)strtoul(sp.substr(0, a).c_str(), nullptr, 10);
++		_bus1 = (uint32_t)strtoul(sp.substr(a + 1, b - a - 1).c_str(), nullptr, 10);
++#ifdef _MSC_VER
++		if(fopen_s(&_busFile, sp.substr(b + 1).c_str(), "w")) _busFile = nullptr;
++#else
++		_busFile = fopen(sp.substr(b + 1).c_str(), "w");
++#endif
++		if(!_busFile) { _busLog = false; return; }
++	}
++	if(_s.frame < _bus0 || _s.frame > _bus1) return;
++	fprintf(_busFile, "%c %u %u %u %04x %02x %llu\n", kind, _s.frame, scanline, hClock, addr & 0xFFFF, value, (unsigned long long)masterClock);
++}
++
++void MisterSnesCrc::CgramWrite(uint16_t scanline)
++{
++	std::lock_guard<std::mutex> g(_lock);
++	if(_enabled) _s.lineCgram = scanline;
++}
++
++void MisterSnesCrc::Pixels(uint16_t scanline, int x0, int x1, const uint16_t* mainScreen, const uint16_t* subScreen,
++                           uint8_t bgMode, bool pseudoHiRes, uint8_t brightness, bool forcedBlank, uint16_t blankColor)
++{
++	std::lock_guard<std::mutex> g(_lock);
++	if(!_enabled) return;
++	if(scanline != _s.lineScanline) {
++		_s.lineScanline = scanline;
++		_s.lineReasons = 0;
++	}
++	// BG modes 5 and 6 show the sub screen on the dot's first half; so does
++	// pseudo-hi-res, unless the core blends the two halves (its Pseudo
++	// Transparency option, on by default), which Mesen does not do
++	bool hiRes = bgMode == 5 || bgMode == 6;
++	if(hiRes || pseudoHiRes) _s.lineReasons |= HiRes;
++	bool halves = hiRes || (pseudoHiRes && !_s.blend);
++	if(forcedBlank) {
++		// output black, latched: the backdrop's colour from CGRAM at the CPU's
++		// address (CGADD) without the PPU's own address (rtl/PPU.vhd: CGRAM_ADDR)
++		bool unknown = blankColor == NoColor && brightness != 0;
++		uint16_t c = unknown ? 0 : Rgb(blankColor == NoColor ? 0 : blankColor, brightness);
++		for(int x = std::max(x0, 0); x <= x1 && x < 256; x++) {
++			_s.lineMain[x] = _s.lineSub[x] = c;
++			_s.lineUnknown[x] = unknown;
++			_s.lineBlanked[x] = true;
++		}
++		return;
++	}
++	for(int x = std::max(x0, 0); x <= x1 && x < 256; x++) {
++		uint16_t m = Rgb(mainScreen[x], brightness);
++		_s.lineMain[x] = m;
++		_s.lineSub[x] = halves ? Rgb(subScreen[x], brightness) : m;
++		_s.lineUnknown[x] = false;
++		_s.lineBlanked[x] = false;
++	}
++}
++
++void MisterSnesCrc::Inidisp(uint16_t scanline, uint16_t hClock, bool forcedBlank)
++{
++	std::lock_guard<std::mutex> g(_lock);
++	if(!_enabled) return;
++	// the core takes INIDISP at its next dot (BG_FORCE_BLANK, rtl/PPU.vhd):
++	// the new value shows from the dot after the one the write falls in
++	int dot = DotAt(hClock) + 1;
++	_s.events.push_back({ scanline, (uint16_t)dot, forcedBlank });
++}
++
++void MisterSnesCrc::WramWrite(uint32_t offset, uint16_t scanline, uint16_t hClock)
++{
++	if(offset >= 0x20000) return;
++	uint32_t now = (uint32_t)(_s.lines * 340 + DotAt(hClock));
++	_wramWritten[offset] = now;
++	if(_hdmaRead[offset] && now - _hdmaRead[offset] <= (uint32_t)MoveDots) {
++		std::lock_guard<std::mutex> g(_lock);
++		if(_enabled && _s.live) _s.reasons |= HdmaRace;
++	}
++}
++
++void MisterSnesCrc::HdmaRead(uint32_t offset, uint16_t scanline, uint16_t hClock)
++{
++	if(offset >= 0x20000) return;
++	uint32_t now = (uint32_t)(_s.lines * 340 + DotAt(hClock));
++	_hdmaRead[offset] = now;
++	if(_wramWritten[offset] && now - _wramWritten[offset] <= (uint32_t)MoveDots) {
++		std::lock_guard<std::mutex> g(_lock);
++		if(_enabled && _s.live) _s.reasons |= HdmaRace;
++	}
++}
++
++void MisterSnesCrc::CpuPpuWrite(uint16_t scanline, uint16_t hClock, uint16_t vblankStart)
++{
++	std::lock_guard<std::mutex> g(_lock);
++	if(!_enabled || !_s.live) return;
++	// A PPU register the CPU writes while the PPU draws, or a few dots away
++	// from that: on the core the write may land a few dots apart, on other
++	// pixels (HDMA's writes are timed by the PPU alike on both)
++	int at = (int)scanline * 340 + DotAt(hClock);
++	for(int v = (int)scanline - 1; v <= (int)scanline + 1; v++) {
++		if(v < 1 || v >= vblankStart) continue;
++		int from = v * 340 + 20, to = v * 340 + 275;
++		if(at >= from - MoveDots && at <= to + MoveDots) {
++			_s.reasons |= MidLine;
++			return;
++		}
++	}
++}
++
++void MisterSnesCrc::EndOfLine(uint16_t scanline, uint16_t vblankStart, bool interlace)
++{
++	Finished done {};
++	bool finished = false;
++	MisterSnesCrc::Sink sink;
++	{
++		std::lock_guard<std::mutex> g(_lock);
++		if(!_enabled) return;
++		bool visible = scanline >= 1 && scanline < vblankStart;
++		uint32_t lineReasons = 0;
++		if(visible) {
++			if(_s.lineScanline != scanline) {
++				// not rendered (Mesen's frame skip): the colours are not known
++				lineReasons |= NotRendered;
++				for(int x = 0; x < 256; x++) _s.lineUnknown[x] = true;
++			} else {
++				lineReasons |= _s.lineReasons;
++				if(_s.lineCgram == scanline) {
++					// CGRAM's address moved while force blank was on: which colour the
++					// core latched depends on when
++					for(int x = 0; x < 256; x++) {
++						if(_s.lineBlanked[x]) _s.lineUnknown[x] = true;
++					}
++				}
++			}
++		}
++		if(interlace) lineReasons |= Interlace;
++		if(vblankStart != 225) lineReasons |= Overscan;
++
++		// this line's INIDISP writes, in order (and those carried over from the line before)
++		vector<Event> mine, later;
++		for(const Event& e : _s.events) {
++			if(e.line == scanline || e.line == NextLine) mine.push_back(e);
++			else later.push_back(e);
++		}
++		std::stable_sort(mine.begin(), mine.end(), [](const Event& a, const Event& b) { return a.dot < b.dot; });
++
++		// the line's 680 edges, then hashed in one go
++		uint16_t out[680];
++		int skip = -1;   // the edge not hashed (the tick's)
++		size_t ei = 0;
++		// the frame's index of a dot's rising edge (after the tick: from the edge after it)
++		auto index = [&](int d) -> int64_t {
++			return skip >= 0 ? (int64_t)_s.sample + 2 * d - (skip + 1) : (int64_t)_s.sample + 2 * d;
++		};
++		for(uint16_t dot = 0; dot < 340; dot++) {
++			bool latch = visible && dot >= 20 && dot <= 275;
++			bool changed = false;
++			for(; ei < mine.size() && mine[ei].dot <= dot; ei++) {
++				if(mine[ei].blank != _s.blank) changed = true;
++				_s.blank = mine[ei].blank;
++			}
++			if(dot == 1 && scanline == vblankStart && _s.tickPending) {
++				// the tick: the core starts the next frame on this rising edge
++				// and does not hash it. Hash what came before into the old frame.
++				if(_s.live) {
++					_s.crc = CrcEdges(_s.crc, out, 2 * dot);
++					_s.sample += 2 * dot;
++					if(_s.dump) {
++						for(int i = 0; i < 2 * dot; i++) {
++							uint16_t rec[4] = { scanline, (uint16_t)(i >> 1), out[i], (uint16_t)((i & 1) ? 0 : 1) };
++							fwrite(rec, sizeof(rec), 1, _s.dump);
++						}
++					}
++				}
++				EndHold(_s.sample);
++				finished = Boundary(&done);
++				skip = 2 * dot;
++			}
++			if(changed) {
++				// a visible dot: Mesen splits its rendering there and the core's
++				// change may land on other pixels; otherwise it may move
++				if(latch) lineReasons |= VisibleBlank;
++				else if(index(dot) < 0) _s.reasons |= BlankNearEdge;
++				else BlankChange((uint32_t)index(dot));
++			}
++			if(latch) {
++				// pixel dot-20 is latched on this dot (BG_OUT: H_CNT 19..274 before the edge)
++				int x = dot - 20;
++				_s.heldSub = _s.lineSub[x];
++				_s.heldMain = _s.lineMain[x];
++				_s.heldUnknown = _s.lineUnknown[x];
++				uint32_t at = (uint32_t)index(dot);
++				EndHold(at);
++				_s.holdFrom = at + 2;
++			}
++			if(!_s.blank && _s.heldUnknown && _s.live) _s.reasons |= HeldUnknown;
++			out[2 * dot] = _s.blank ? 0 : _s.heldSub;
++			out[2 * dot + 1] = _s.blank ? 0 : _s.heldMain;
++		}
++		if(_s.live) {
++			int from = skip >= 0 ? skip + 1 : 0;
++			_s.crc = CrcEdges(_s.crc, out + from, 680 - from);
++			if(_s.dump) {
++				for(int i = from; i < 680; i++) {
++					uint16_t rec[4] = { scanline, (uint16_t)(i >> 1), out[i], (uint16_t)((i & 1) ? 0 : 1) };
++					fwrite(rec, sizeof(rec), 1, _s.dump);
++				}
++			}
++			_s.sample += 680 - from;
++		}
++		// a line's own reasons count for the frame its visible dots are in (the
++		// tick line has none: it is in VBlank)
++		_s.reasons |= lineReasons;
++		for(; ei < mine.size(); ei++) {
++			Event e = mine[ei];
++			e.line = NextLine;
++			e.dot = (uint16_t)(e.dot >= 340 ? e.dot - 340 : 0);
++			later.push_back(e);
++		}
++		_s.events.swap(later);
++		_s.lineScanline = -1;
++		_s.lineCgram = -1;
++		_s.lines++;
++		if(finished) sink = _s.sink;
++	}
++	if(finished && sink) sink(done.frame, done.crc, done.reasons, done.moves);
++}
+diff --git a/Core/Netplay/Mister/MisterSnesCrc.h b/Core/Netplay/Mister/MisterSnesCrc.h
+new file mode 100644
+index 00000000..d94e5000
+--- /dev/null
++++ b/Core/Netplay/Mister/MisterSnesCrc.h
+@@ -0,0 +1,138 @@
++// MisterSnesCrc.h — the MiSTer SNES core's per-frame netplay CRC, computed
++// from Mesen's PPU as the frame is emulated (SPEC 6, the CRC).
++//
++// The core (SNES_MiSTer rtl/netplay.sv) hashes, from its frame tick (the
++// start of VBlank) to the next, every edge of the PPU's dot clock: two per dot,
++// 340 dots on every line, the blanking periods included. Each edge gives the
++// colour the PPU outputs then, {B[7:3], G[7:3], R[7:3]} after brightness, as
++// two bytes; a frame starts as the CRC-32 of its two inputs. The PPU
++// (rtl/PPU.vhd) outputs a pixel's sub-screen colour on the dot's rising edge
++// and its main-screen colour on the falling one (the same colour unless the
++// line is hi-res), latches a new pixel only on the 256 dots of a visible line
++// and holds the last one through the blanking, and outputs black while force
++// blank is on (INIDISP bit 7, taken at each dot).
++//
++// Here: the PPU hands over each visible line's colours as it renders them
++// (Pixels), every INIDISP write (Inidisp), and the end of every line
++// (EndOfLine), where that line's 680 edges are hashed. Tick() is the frame
++// tick; the frame boundary is one dot into the first VBlank line, where the
++// core's tick lands.
++//
++// The picture is the same edge for edge; where force blank changes is not
++// quite: the CPU writes INIDISP (usually in its NMI handler) a few dots apart
++// on the core and in Mesen, because their CPUs are not alike cycle for cycle
++// (a game's wait for the sound CPU or for the NMI ends a little apart). A
++// change in the blanking over a held colour that is not black moves the
++// frame's CRC. So each frame also gives, for each such change, what the CRC
++// becomes with the change up to MoveDots earlier or later (Matches()); the
++// frame's other edges stay exact.
++//
++// A frame whose CRC Mesen cannot give as the core does is marked not exact
++// (Reason): the session neither sends nor compares it.
++#pragma once
++#include "pch.h"
++#include <atomic>
++#include <functional>
++
++class MisterSnesCrc
++{
++public:
++	// How far (in dots) a force blank change may lie from Mesen's on the core
++	static constexpr int MoveDots = 32;
++
++	// Why a frame's CRC may differ from the core's (a bit set = not exact)
++	enum Reason : uint32_t
++	{
++		HeldUnknown = 1,     // force blank ended over a colour the core latched while it was on
++		VisibleBlank = 2,    // force blank changed during a line's visible dots
++		HiRes = 4,           // a hi-res or pseudo-hi-res line (not compared against the core yet)
++		Interlace = 8,       // an interlaced frame (not compared yet)
++		Overscan = 16,       // 239 visible lines (not compared yet)
++		NotRendered = 32,    // a visible line Mesen did not render (frame skip)
++		BlankNearEdge = 64,  // a force blank change within MoveDots of visible dots, another change or the frame's ends
++		ManyBlanks = 128,    // more than three force blank changes that matter
++		MidLine = 256,       // the CPU wrote a PPU register while (or just before or after) it drew
++		HdmaRace = 512,      // the CPU (or its DMA) wrote WRAM that HDMA read within MoveDots of the write
++	};
++	// The reasons that come from the CPU's timing: such a frame is most likely
++	// the core's still, and is compared, but alone a difference is no desync
++	static constexpr uint32_t TimingReasons = VisibleBlank | BlankNearEdge | ManyBlanks | MidLine | HdmaRace;
++
++	// What the session gets for every frame: its number, the CRC, the reasons
++	// it may not be exact (0: exact), and what each force blank change does to
++	// the CRC moved by -MoveDots..MoveDots dots (Matches())
++	using Sink = std::function<void(uint32_t frame, uint32_t crc, uint32_t reasons, const vector<vector<uint32_t>>& moves)>;
++
++	// The netplay module's side (MisterNetplay):
++	// Enable() before the session's power cycle, so the new console is
++	// followed from its power-on (the colour it holds and force blank carry
++	// over from frame 0, which is not hashed). Run() when the session runs,
++	// with INPUT[0]: frame 0's CRC is that input alone (the core starts hashing
++	// pixels at its first tick). Tick(k) at frame tick k, with INPUT[k].
++	static void Enable(Sink sink, bool blend);
++	static void Run(uint16_t p1, uint16_t p2);
++	static void Tick(uint32_t frame, uint16_t p1, uint16_t p2);
++	static void Disable();
++	static bool Enabled() { return _enabled.load(std::memory_order_relaxed); }
++
++	// Whether the core's CRC `peer` is one this frame can have: its CRC with
++	// each force blank change moved by one of its `moves` (none: the CRC itself)
++	static bool Matches(uint32_t crc, const vector<vector<uint32_t>>& moves, uint32_t peer);
++
++	// The PPU's side (emulation thread), only while Enabled().
++	// PowerOn: a new or reset PPU. Pixels: x0..x1 of the visible line being
++	// rendered, main and sub screen after colour math and before brightness,
++	// with the BG mode, pseudo-hi-res, brightness and force blank they were
++	// rendered with (Mesen's buffers are black under force blank).
++	// CpuPpuWrite: the CPU wrote a PPU register ($2100-$2133).
++	static void PowerOn();
++	// forcedBlank: also the colour the core latches then (blankColor, before
++	// brightness; NoColor: not known)
++	static constexpr uint16_t NoColor = 0xFFFF;
++	static void Pixels(uint16_t scanline, int x0, int x1, const uint16_t* mainScreen, const uint16_t* subScreen,
++	                   uint8_t bgMode, bool pseudoHiRes, uint8_t brightness, bool forcedBlank, uint16_t blankColor);
++	// CgramWrite: $2121 or $2122 written (under force blank the colour the core latches may change within the line)
++	static void CgramWrite(uint16_t scanline);
++	static void Inidisp(uint16_t scanline, uint16_t hClock, bool forcedBlank);
++	static void CpuPpuWrite(uint16_t scanline, uint16_t hClock, uint16_t vblankStart);
++	// WramWrite: the CPU or its DMA wrote WRAM (offset 0..$1FFFF); HdmaRead:
++	// HDMA read it (a game that changes an HDMA table while HDMA reads it:
++	// which value HDMA gets depends on the CPU's timing)
++	static void WramWrite(uint32_t offset, uint16_t scanline, uint16_t hClock);
++	static void HdmaRead(uint32_t offset, uint16_t scanline, uint16_t hClock);
++	static inline bool InHdma = false;   // set by the DMA controller while HDMA runs
++	// The WRAM offset of a CPU address, -1 if it is not WRAM
++	static int WramOffset(uint32_t addr)
++	{
++		uint8_t bank = (uint8_t)(addr >> 16);
++		uint16_t a = (uint16_t)addr;
++		if((bank & 0xFE) == 0x7E) return (int)(((bank & 1u) << 16) | a);
++		if(!(bank & 0x40) && a < 0x2000) return a;
++		return -1;
++	}
++	static void EndOfLine(uint16_t scanline, uint16_t vblankStart, bool interlace);
++
++	// Tests (MNP_CRCDUMP=F,F,...:DIR): every hashed edge of those frames as
++	// DIR/mesen_F.bin, in tools/snes_crc's format
++	static void SetDump(const string& spec);
++
++	// Tests (MNP_BUSLOG=F0:F1:FILE): the bus in frames F0..F1, as tools/snes_crc's
++	// --trace logs the core's: "W frame line hclock addr data clock" a CPU
++	// write to the B bus, "H ..." a DMA or HDMA one, "A ..." a CPU write to
++	// $4200-$43FF (clock: master clocks since power-on)
++	static bool BusLogOn() { return _busLog; }
++	static void BusLog(char kind, uint32_t addr, uint8_t value, uint16_t scanline, uint16_t hClock, uint64_t masterClock);
++
++	// The core's brightness (PPU_PKG.vhd Bright) of a 5-bit channel: the top
++	// five of its eight bits
++	static uint8_t Bright(uint8_t mb, uint8_t c)
++	{
++		if(mb == 0) return 0;
++		uint32_t t = (uint32_t)c * (mb + 1u);
++		return (uint8_t)((((t >> 1) + (t >> 6)) & 0xFF) >> 3);
++	}
++
++private:
++	static inline std::atomic<bool> _enabled { false };
++	static inline bool _busLog = false;
++};
+diff --git a/Core/Netplay/Mister/MnpSession.cpp b/Core/Netplay/Mister/MnpSession.cpp
+index c82f2164..c461069f 100644
+--- a/Core/Netplay/Mister/MnpSession.cpp
++++ b/Core/Netplay/Mister/MnpSession.cpp
+@@ -19,6 +19,8 @@ Session::Session(Mode mode, uint8_t delay, Mailbox mb, Transport *net, Recording
+ 	remote_.assign(WIN, Slot16{0, 0, false});
+ 	my_crc_.assign(WIN, Slot32{0, 0, false});
+ 	peer_crc_.assign(WIN, Slot32{0, 0, false});
++	match_crc_.assign(WIN, Slot32{0, 0, false});
++	match_risky_.assign(WIN, 0);
+ }
+ 
+ void Session::set_local(const LocalInfo &info)
+@@ -385,11 +387,21 @@ void Session::handle_packet(uint64_t now, const Packet &p)
+ 
+ 	case P_CRC:
+ 		// the peer may start a little earlier: keep its CRCs while we wait
+-		if (phase_ == PH_RUN || phase_ == PH_READY) put_crc(peer_crc_.data(), p.crc.frame, p.crc.crc, now);
++		if (phase_ == PH_RUN || phase_ == PH_READY)
++		{
++			if (peer_crc_hook_) peer_crc_hook_(p.crc.frame, p.crc.crc);
++			put_crc(peer_crc_.data(), p.crc.frame, p.crc.crc, now);
++		}
+ 		break;
+ 
+ 	case P_BYE:
+-		if (phase_ != PH_DONE) fail(now, 0, "Netplay: other player left");
++		// Mesen: reason 1 is the peer's CRC check (fail(now, 1, "DESYNC ..."))
++		if (phase_ != PH_DONE && p.reason == 1)
++		{
++			peer_desync_ = true;
++			fail(now, 0, "Netplay: DESYNC (the other player's check)");
++		}
++		else if (phase_ != PH_DONE) fail(now, 0, "Netplay: other player left");
+ 		break;
+ 
+ 	default:
+@@ -435,17 +447,48 @@ void Session::start_run(uint64_t now)
+ 	else say(mode_ == M_RECORD ? "Netplay: recording" : "Netplay: replaying");
+ }
+ 
++// Mesen: a CRC_MATCH or CRC_RISKY frame with both CRCs in hand
++void Session::resolve_match(uint32_t f, uint32_t mine, uint32_t peer, bool risky, uint64_t now)
++{
++	bool ok = crc_match_ && crc_match_(f, peer);
++	if (ok) crc_strike_ = 0;
++	else if (risky)
++	{
++		crc_risky_differed_++;
++		if (crc_strike_++ == 0) crc_strike_first_ = f;
++		if (crc_strike_ < crc_strikes_) return;
++	}
++	if (crc_send_)
++	{
++		Packet p {};
++		p.type = P_CRC;
++		p.session = sess_;
++		p.crc.frame = f;
++		p.crc.crc = ok ? peer : mine;
++		send(p);
++	}
++	if (ok) crc_checked_++;
++	else { desync_frame_ = risky ? crc_strike_first_ : f; fail(now, 1, "Netplay: DESYNC at frame %u", desync_frame_); }
++}
++
+ void Session::put_crc(Slot32 *ring, uint32_t f, uint32_t v, uint64_t now)
+ {
+ 	Slot32 &s = ring[f % WIN];
+ 	s.f = f; s.v = v; s.ok = true;
+ 
++	if (ring == peer_crc_.data())
++	{
++		Slot32 &m = match_crc_[f % WIN];
++		if (m.ok && m.f == f) { m.ok = false; resolve_match(f, m.v, v, match_risky_[f % WIN] != 0, now); return; }
++	}
++
+ 	Slot32 *other = (ring == my_crc_.data()) ? peer_crc_.data() : my_crc_.data();
+ 	Slot32 &o = other[f % WIN];
+ 	if (o.ok && o.f == f)
+ 	{
+-		if (o.v != v) { fail(now, 1, "Netplay: DESYNC at frame %u", f); return; }
++		if (o.v != v) { desync_frame_ = f; fail(now, 1, "Netplay: DESYNC at frame %u", f); return; }
+ 		crc_checked_++;
++		crc_strike_ = 0;
+ 	}
+ }
+ 
+@@ -538,15 +581,26 @@ void Session::run(uint64_t now)
+ 				crc_checked_++;
+ 			}
+ 		}
+-		else
++		else if (crc_kind_ && (crc_kind_(f) == CRC_MATCH || crc_kind_(f) == CRC_RISKY))
+ 		{
+-			Packet p {};
+-			p.type = P_CRC;
+-			p.session = sess_;
+-			p.crc.frame = f;
+-			p.crc.crc = c;
+-			send(p);
+-			put_crc(my_crc_.data(), f, c, now);
++			if (!crc_compare_) continue;
++			bool risky = crc_kind_(f) == CRC_RISKY;
++			Slot32 &p = peer_crc_[f % WIN];
++			if (p.ok && p.f == f) resolve_match(f, c, p.v, risky, now);
++			else { match_crc_[f % WIN] = Slot32{f, c, true}; match_risky_[f % WIN] = risky; }
++		}
++		else if (!crc_kind_ || crc_kind_(f) == CRC_EXACT)
++		{
++			if (crc_send_)
++			{
++				Packet p {};
++				p.type = P_CRC;
++				p.session = sess_;
++				p.crc.frame = f;
++				p.crc.crc = c;
++				send(p);
++			}
++			if (crc_compare_) put_crc(my_crc_.data(), f, c, now);
+ 		}
+ 	}
+ 
+diff --git a/Core/Netplay/Mister/MnpSession.h b/Core/Netplay/Mister/MnpSession.h
+index 7b1fccab..553ee1cd 100644
+--- a/Core/Netplay/Mister/MnpSession.h
++++ b/Core/Netplay/Mister/MnpSession.h
+@@ -9,6 +9,7 @@
+ 
+ #include <stdint.h>
+ #include <stddef.h>
++#include <functional>
+ #include <vector>
+ #include "MnpProto.h"
+ 
+@@ -126,6 +127,35 @@ public:
+ 	void set_adopt_peer(bool on) { adopt_peer_ = on; }
+ 	const LocalInfo &local() const { return info_; }
+ 
++	// Mesen: what becomes of the CRCs this side's core posts. send: CRC
++	// packets to the peer; compare: against the peer's (a difference ends the
++	// session with "DESYNC at frame N"); kind(f): CRC_SKIP for a frame whose
++	// CRC this side cannot compute as the core does (neither sent nor
++	// compared), CRC_EXACT for one it computes exactly, CRC_MATCH for one that
++	// is exact but for where force blank changes: it waits for the peer's CRC,
++	// match(f, peer) says whether the peer's is one this frame can have, and
++	// then the peer's value is the one sent (or this side's own, which shows
++	// the peer the difference). Without a policy: all sent and compared, as on
++	// a MiSTer. CRC_RISKY: like CRC_MATCH, for a frame whose CRC depends on
++	// the CPU's timing (it waits for the peer's and compares it), but a
++	// difference ends the session only after `strikes` such frames in a row
++	// differ (a session that has parted differs on every frame; the CPUs'
++	// timing on one now and then); on a difference nothing is sent, until
++	// then.
++	enum CrcKind { CRC_SKIP, CRC_EXACT, CRC_MATCH, CRC_RISKY };
++	void set_crc_policy(bool send, bool compare, std::function<CrcKind(uint32_t)> kind, std::function<bool(uint32_t, uint32_t)> match,
++	                    uint32_t strikes)
++	{
++		crc_send_ = send; crc_compare_ = compare; crc_kind_ = std::move(kind); crc_match_ = std::move(match); crc_strikes_ = strikes;
++	}
++	uint32_t crc_risky_differed() const { return crc_risky_differed_; }   // CRC_RISKY frames that differed (alone)
++	// Mesen: every CRC the peer sends (its frame and value), for a recording
++	void set_peer_crc_hook(std::function<void(uint32_t, uint32_t)> hook) { peer_crc_hook_ = std::move(hook); }
++	// Mesen: the frame of the CRC difference that ended the session (UINT32_MAX:
++	// none seen here), and whether the peer ended it for one (its BYE's reason)
++	uint32_t desync_frame() const { return desync_frame_; }
++	bool peer_desync() const { return peer_desync_; }
++
+ private:
+ 	static constexpr uint32_t WIN = 1024;   // frames of history kept per stream
+ 
+@@ -172,6 +202,16 @@ private:
+ 	uint32_t   host_settings_ = 0;
+ 	bool       adopt_peer_ = false;
+ 	void       adopt(const Hello &h);
++	bool       crc_send_ = true, crc_compare_ = true;
++	std::function<CrcKind(uint32_t)> crc_kind_;
++	std::function<bool(uint32_t, uint32_t)> crc_match_;
++	std::vector<Slot32> match_crc_;   // this side's CRC_MATCH and CRC_RISKY frames waiting for the peer's
++	std::vector<uint8_t> match_risky_;
++	uint32_t   crc_strikes_ = 30, crc_strike_ = 0, crc_strike_first_ = 0, crc_risky_differed_ = 0;
++	void resolve_match(uint32_t f, uint32_t mine, uint32_t peer, bool risky, uint64_t now);
++	std::function<void(uint32_t, uint32_t)> peer_crc_hook_;
++	uint32_t   desync_frame_ = UINT32_MAX;
++	bool       peer_desync_ = false;
+ 	bool       reload_req_ = false;
+ 	bool       peer_started_ = false;
+ 	char       msg_[96] = "Netplay: waiting for core";
+diff --git a/Core/SNES/SnesDmaController.cpp b/Core/SNES/SnesDmaController.cpp
+index 9c96636c..eaa35ba3 100644
+--- a/Core/SNES/SnesDmaController.cpp
++++ b/Core/SNES/SnesDmaController.cpp
+@@ -1,4 +1,6 @@
+ #include "pch.h"
++#include "Netplay/Mister/MisterPowerOn.h"
++#include "Netplay/Mister/MisterSnesCrc.h"
+ #include "SNES/SnesDmaController.h"
+ #include "SNES/DmaControllerTypes.h"
+ #include "SNES/SnesMemoryManager.h"
+@@ -106,8 +108,66 @@ void SnesDmaController::RunDma(DmaChannelConfig& channel)
+ 	channel.DmaActive = false;
+ }
+ 
++// MiSTer netplay: a DMA as long as in the MiSTer SNES core (rtl/CPU.vhd), so
++// that the CPU stays in step with the core's (the frame CRC sees where the
++// CPU switches force blank, and a game can see the time). The core's DMA
++// clock (DMA_CLK_CNT, 8 master clocks, free-running from reset) takes the bus
++// when it next counts 7, 1 to 8 clocks after the CPU cycle that follows the
++// $420B write, and starts the first transfer at its next 7, one clock later
++// (INT_CLKF_CE is a register); each transfer takes 8 clocks, a change of
++// channel 8 more (DS_NEXT), with no other overhead. The CPU's clock counter
++// (P65_CLK_CNT) runs on through the DMA: the CPU resumes on its own cycle
++// grid, at least two clocks after the DMA lets go.
++void SnesDmaController::RunDmaAsMister()
++{
++	uint64_t start = _memoryManager->GetMasterClock();
++	uint8_t cpuSpeed = _memoryManager->GetCpuSpeed();
++
++	uint32_t align = 1 + ((MisterPowerOn::DmaPhase - (int)(start & 7)) & 7);
++	_memoryManager->IncMasterClockBy(align + 9);
++	_dmaClockCounter = align + 9;
++
++	bool first = true;
++	for(int i = 0; i < 8; i++) {
++		DmaChannelConfig& channel = _state.Channel[i];
++		if(!channel.DmaActive) {
++			continue;
++		}
++		if(!first) {
++			_memoryManager->IncMasterClockBy(8);
++			_dmaClockCounter += 8;
++		}
++		first = false;
++		_activeChannel = i;
++
++		const uint8_t* transferOffsets = _transferOffset[channel.TransferMode];
++		uint32_t n = 0;
++		do {
++			CopyDmaByte(
++				(channel.SrcBank << 16) | channel.SrcAddress,
++				0x2100 | (channel.DestAddress + transferOffsets[n & 0x03]),
++				channel.InvertDirection);
++
++			if(!channel.FixedTransfer) {
++				channel.SrcAddress += channel.Decrement ? -1 : 1;
++			}
++
++			channel.TransferSize--;
++			n++;
++			ProcessPendingTransfers();
++		} while(channel.TransferSize > 0 && channel.DmaActive);
++		_dmaClockCounter += 8 * n;
++		channel.DmaActive = false;
++	}
++
++	uint64_t elapsed = _memoryManager->GetMasterClock() - start;
++	uint64_t cycles = (elapsed + 2 + cpuSpeed - 1) / cpuSpeed;
++	_memoryManager->IncMasterClockBy((uint32_t)(start + cycles * cpuSpeed - _memoryManager->GetMasterClock()));
++}
++
+ bool SnesDmaController::InitHdmaChannels()
+ {
++	struct HdmaFlag { bool old = MisterSnesCrc::InHdma; HdmaFlag() { MisterSnesCrc::InHdma = true; } ~HdmaFlag() { MisterSnesCrc::InHdma = old; } } hdmaFlag;
+ 	_hdmaInitPending = false;
+ 
+ 	for(int i = 0; i < 8; i++) {
+@@ -232,6 +292,8 @@ bool SnesDmaController::HasActiveDmaChannel()
+ 
+ bool SnesDmaController::ProcessHdmaChannels()
+ {
++	//MiSTer netplay: HDMA's reads (the frame CRC looks for tables the CPU changes as HDMA reads them)
++	struct HdmaFlag { bool old = MisterSnesCrc::InHdma; HdmaFlag() { MisterSnesCrc::InHdma = true; } ~HdmaFlag() { MisterSnesCrc::InHdma = old; } } hdmaFlag;
+ 	_hdmaPending = false;
+ 
+ 	if(!_state.HdmaChannels) {
+@@ -387,6 +449,12 @@ bool SnesDmaController::ProcessPendingTransfers()
+ 	} else if(_dmaPending) {
+ 		_dmaPending = false;
+ 
++		if(MisterPowerOn::CoreTiming) {
++			RunDmaAsMister();
++			UpdateNeedToProcessFlag();
++			return true;
++		}
++
+ 		SyncStartDma();
+ 		_memoryManager->IncMasterClock8();
+ 		_dmaClockCounter += 8;
+diff --git a/Core/SNES/SnesDmaController.h b/Core/SNES/SnesDmaController.h
+index d5c9f846..1f9f27cd 100644
+--- a/Core/SNES/SnesDmaController.h
++++ b/Core/SNES/SnesDmaController.h
+@@ -27,6 +27,7 @@ private:
+ 	void CopyDmaByte(uint32_t addressBusA, uint16_t addressBusB, bool fromBtoA);
+ 
+ 	void RunDma(DmaChannelConfig& channel);
++	void RunDmaAsMister();
+ 
+ 	void RunHdmaTransfer(DmaChannelConfig& channel);
+ 	bool ProcessHdmaChannels();
+diff --git a/Core/SNES/SnesMemoryManager.cpp b/Core/SNES/SnesMemoryManager.cpp
+index 4dbb54ec..bdca7e2a 100644
+--- a/Core/SNES/SnesMemoryManager.cpp
++++ b/Core/SNES/SnesMemoryManager.cpp
+@@ -1,5 +1,6 @@
+ #include "pch.h"
+ #include "Netplay/Mister/MisterPowerOn.h"
++#include "Netplay/Mister/MisterSnesCrc.h"
+ #include "SNES/SnesMemoryManager.h"
+ #include "SNES/SnesConsole.h"
+ #include "SNES/BaseCartridge.h"
+@@ -205,6 +206,13 @@ void SnesMemoryManager::IncrementMasterClockValue(uint16_t cyclesToRun)
+ 	}
+ }
+ 
++void SnesMemoryManager::IncMasterClockBy(uint32_t clocks)
++{
++	for(uint32_t i = 0; i < clocks / 2; i++) {
++		Exec();
++	}
++}
++
+ void SnesMemoryManager::Exec()
+ {
+ 	_masterClock += 2;
+@@ -295,6 +303,10 @@ uint8_t SnesMemoryManager::Read(uint32_t addr, MemoryOperationType type)
+ uint8_t SnesMemoryManager::ReadDma(uint32_t addr, bool forBusA)
+ {
+ 	IncMasterClock4();
++	if(MisterSnesCrc::InHdma && forBusA && MisterSnesCrc::Enabled()) {
++		int wram = MisterSnesCrc::WramOffset(addr);
++		if(wram >= 0) MisterSnesCrc::HdmaRead((uint32_t)wram, _ppu->GetScanline(), _hClock);
++	}
+ 
+ 	uint8_t value;
+ 	IMemoryHandler* handler = _mappings.GetHandler(addr);
+@@ -347,6 +359,22 @@ void SnesMemoryManager::PeekBlock(uint32_t addr, uint8_t* dest)
+ void SnesMemoryManager::Write(uint32_t addr, uint8_t value, MemoryOperationType type)
+ {
+ 	(this->*_execWrite)();
++	if(MisterSnesCrc::Enabled()) {
++		//MiSTer netplay: the frame CRC cannot count on where the CPU's PPU writes land while the PPU draws,
++		//nor on which value HDMA reads from a table the CPU changes as it reads it
++		uint16_t reg = (uint16_t)addr;
++		if((addr & 0x400000) == 0 && reg >= 0x2100 && reg <= 0x2133 && !(reg >= 0x2115 && reg <= 0x2119)) {
++			//(not VRAM's address and data: they do not draw)
++			MisterSnesCrc::CpuPpuWrite(_ppu->GetScanline(), _hClock, _ppu->GetVblankStart());
++		}
++		int wram = MisterSnesCrc::WramOffset(addr);
++		if(wram < 0 && (addr & 0x40FFFF) == 0x2180) wram = (int)GetWramPosition();
++		if(wram >= 0) MisterSnesCrc::WramWrite((uint32_t)wram, _ppu->GetScanline(), _hClock);
++	}
++	if(MisterSnesCrc::BusLogOn() && (addr & 0x400000) == 0) {
++		if((addr & 0xFF00) == 0x2100) MisterSnesCrc::BusLog('W', addr, value, _ppu->GetScanline(), _hClock, _masterClock);
++		else if((addr & 0xFE00) == 0x4200) MisterSnesCrc::BusLog('A', addr, value, _ppu->GetScanline(), _hClock, _masterClock);
++	}
+ 
+ 	if(_emu->ProcessMemoryWrite<CpuType::Snes>(addr, value, type)) {
+ 		IMemoryHandler* handler = _mappings.GetHandler(addr);
+@@ -362,6 +390,11 @@ void SnesMemoryManager::Write(uint32_t addr, uint8_t value, MemoryOperationType
+ void SnesMemoryManager::WriteDma(uint32_t addr, uint8_t value, bool forBusA)
+ {
+ 	IncMasterClock4();
++	if(MisterSnesCrc::BusLogOn() && (addr & 0xFF00) == 0x2100 && !forBusA) MisterSnesCrc::BusLog('H', addr, value, _ppu->GetScanline(), _hClock, _masterClock);
++	if(MisterSnesCrc::Enabled() && !MisterSnesCrc::InHdma) {
++		int wram = forBusA ? MisterSnesCrc::WramOffset(addr) : ((addr & 0xFFFF) == 0x2180 ? (int)GetWramPosition() : -1);
++		if(wram >= 0) MisterSnesCrc::WramWrite((uint32_t)wram, _ppu->GetScanline(), _hClock);
++	}
+ 	if(_emu->ProcessMemoryWrite<CpuType::Snes>(addr, value, MemoryOperationType::DmaWrite)) {
+ 		IMemoryHandler* handler = _mappings.GetHandler(addr);
+ 		if(handler) {
+diff --git a/Core/SNES/SnesMemoryManager.h b/Core/SNES/SnesMemoryManager.h
+index 02ee053b..8ae0486b 100644
+--- a/Core/SNES/SnesMemoryManager.h
++++ b/Core/SNES/SnesMemoryManager.h
+@@ -84,6 +84,7 @@ public:
+ 	void IncMasterClock40();
+ 	void IncMasterClockStartup();
+ 	void IncrementMasterClockValue(uint16_t value);
++	void IncMasterClockBy(uint32_t clocks);   // any even number of master clocks
+ 
+ 	uint8_t Read(uint32_t addr, MemoryOperationType type);
+ 	uint8_t ReadDma(uint32_t addr, bool forBusA);
+diff --git a/Core/SNES/SnesPpu.cpp b/Core/SNES/SnesPpu.cpp
+index c1d93cf3..f4768166 100644
+--- a/Core/SNES/SnesPpu.cpp
++++ b/Core/SNES/SnesPpu.cpp
+@@ -20,6 +20,7 @@
+ #include "Shared/RewindManager.h"
+ #include "Utilities/HexUtilities.h"
+ #include "Utilities/Serializer.h"
++#include "Netplay/Mister/MisterSnesCrc.h"
+ 
+ SnesPpu::SnesPpu(Emulator* emu, SnesConsole* console)
+ {
+@@ -73,6 +74,8 @@ void SnesPpu::PowerOn()
+ 	memset(_spriteIndexes, 0xFF, sizeof(_spriteIndexes));
+ 
+ 	UpdateNmiScanline();
++
++	if(MisterSnesCrc::Enabled()) MisterSnesCrc::PowerOn();
+ }
+ 
+ void SnesPpu::Reset()
+@@ -80,6 +83,8 @@ void SnesPpu::Reset()
+ 	_scanline = 0;
+ 	_state.ForcedBlank = true;
+ 	_oddFrame = 0;
++
++	if(MisterSnesCrc::Enabled()) MisterSnesCrc::PowerOn();
+ }
+ 
+ uint32_t SnesPpu::GetFrameCount()
+@@ -473,6 +478,8 @@ bool SnesPpu::ProcessEndOfScanline(uint16_t& hClock)
+ 			}
+ 		}
+ 
++		if(MisterSnesCrc::Enabled()) MisterSnesCrc::EndOfLine(_scanline, _vblankStartScanline, _state.ScreenInterlace);
++
+ 		_scanline++;
+ 		hClock = 0;
+ 
+@@ -517,6 +524,11 @@ bool SnesPpu::ProcessEndOfScanline(uint16_t& hClock)
+ 				_skipRender = true;
+ 			}
+ 
++			if(MisterSnesCrc::Enabled()) {
++				//MiSTer netplay: the frame CRC needs every pixel
++				_skipRender = false;
++			}
++
+ 			//Ensure the SPC is re-enabled for the next frame
+ 			_spc->SetSpcState(true);
+ 		}
+@@ -918,6 +930,14 @@ void SnesPpu::RenderScanline()
+ 		}
+ 
+ 		ApplyColorMath();
++		if(MisterSnesCrc::Enabled()) {
++			//MiSTer netplay: the colours as the MiSTer SNES core outputs them, for its frame CRC
++			//(under force blank the core still latches a colour: CGRAM at the CPU's address, as the backdrop, which
++			//shows if force blank ends in the blanking; known when no colour math or clipping applies to it)
++			bool plainBackdrop = _state.ColorMathClipMode == ColorWindowMode::Never && !(_state.ColorMathEnabled & 0x20);
++			MisterSnesCrc::Pixels(_scanline, _drawStartX, _drawEndX, _mainScreenBuffer, _subScreenBuffer, _state.BgMode, _state.HiResMode,
++				_state.ScreenBrightness, _state.ForcedBlank, plainBackdrop ? _cgram[_state.CgramAddress] : MisterSnesCrc::NoColor);
++		}
+ 		ApplyBrightness<true>();
+ 		ApplyHiResMode();
+ 
+@@ -1906,6 +1926,7 @@ void SnesPpu::Write(uint32_t addr, uint8_t value)
+ 
+ 			_state.ForcedBlank = (value & 0x80) != 0;
+ 			_state.ScreenBrightness = value & 0x0F;
++			if(MisterSnesCrc::Enabled()) MisterSnesCrc::Inidisp(_scanline, _memoryManager->GetHClock(), _state.ForcedBlank);
+ 			break;
+ 
+ 		case 0x2101:
+@@ -2123,12 +2144,14 @@ void SnesPpu::Write(uint32_t addr, uint8_t value)
+ 			break;
+ 
+ 		case 0x2121:
++			if(MisterSnesCrc::Enabled()) MisterSnesCrc::CgramWrite(_scanline);
+ 			//CGRAM Address(CGADD)
+ 			_state.CgramAddress = value;
+ 			_state.CgramAddressLatch = false;
+ 			break;
+ 
+ 		case 0x2122:
++			if(MisterSnesCrc::Enabled()) MisterSnesCrc::CgramWrite(_scanline);
+ 			//CGRAM Data write (CGDATA)
+ 			if(_state.CgramAddressLatch) {
+ 				//MSB ignores the 7th bit (colors are 15-bit only)
+-- 
+2.43.0
+
